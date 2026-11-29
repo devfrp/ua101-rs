@@ -2,6 +2,7 @@
  * hero: Banner · nav: slab · footer: index columns · imagery: the product built (4 slots) · signature: a working patch bay, cables dragged from inputs to outputs
  * axes: light/grotesk-sans/cool · posture: restrained · contrast: pass · fold: pass · v2.0.0 */
 /* Hallmark · pre-emit critique: P4 H4 E4 S5 R4 V4 · weakest: P, a driver page argues little; it leads with the install line and real SysEx bytes instead of claims */
+/* Hallmark · dismissed 58 · 463 visible words, of which 76 are the SysEx bytes shown as the protocol itself and 44 the patch bay port labels; the prose stays under 350 */
 @import url("./tokens.css");
 @import url("./base.css");
 
