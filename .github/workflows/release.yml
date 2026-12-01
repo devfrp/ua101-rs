@@ -75,18 +75,50 @@ jobs:
   windows:
     name: windows (x86_64)
     runs-on: windows-latest
+    env:
+      # Code signing through SignPath (README, "Code signing policy"). Until
+      # the SIGNPATH_API_TOKEN secret exists, the release is built unsigned.
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --locked -p ua101-cli -p ua101-panel -p ua101-winusb
+      - name: Collect programs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory bin | Out-Null
+          Copy-Item target/release/ua101.exe, target/release/ua101-panel.exe, `
+            target/release/ua101-winusb.exe bin/
+      - name: Upload programs for signing
+        id: unsigned-programs
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-programs
+          path: bin/*.exe
+      - name: Sign programs (SignPath)
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: programs
+          github-artifact-id: ${{ steps.unsigned-programs.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-programs
+      - name: Use the signed programs
+        if: env.SIGNPATH_API_TOKEN != ''
+        shell: pwsh
+        run: Copy-Item signed-programs/*.exe bin/ -Force
       - name: Package
         shell: pwsh
         run: |
-          Copy-Item target/release/ua101.exe ua101-windows-x86_64.exe
-          Copy-Item target/release/ua101-panel.exe ua101-panel-windows-x86_64.exe
+          Copy-Item bin/ua101.exe ua101-windows-x86_64.exe
+          Copy-Item bin/ua101-panel.exe ua101-panel-windows-x86_64.exe
           New-Item -ItemType Directory dist/ua101-windows | Out-Null
-          Copy-Item target/release/ua101.exe, target/release/ua101-panel.exe, `
-            target/release/ua101-winusb.exe, `
+          Copy-Item bin/ua101.exe, bin/ua101-panel.exe, bin/ua101-winusb.exe, `
             packaging/windows/README.md, LICENSE-MIT, LICENSE-APACHE dist/ua101-windows/
           Compress-Archive -Path dist/ua101-windows -DestinationPath ua101-windows-x86_64.zip
       - name: Installer (Inno Setup)
@@ -95,14 +127,38 @@ jobs:
           choco install innosetup --no-progress -y
           $version = "${{ github.ref_name }}".TrimStart("v")
           if (-not ($version -match '^[0-9]')) { $version = "0.0.0" }
+          New-Item -ItemType Directory setup | Out-Null
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
             "/DAppVersion=$version" "/DSrc=$PWD\dist\ua101-windows" `
-            "/O$PWD" packaging\windows\ua101.iss
+            "/O$PWD\setup" packaging\windows\ua101.iss
+      - name: Upload the installer for signing
+        id: unsigned-installer
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: setup/ua101-setup-windows-x86_64.exe
+      - name: Sign the installer (SignPath)
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+      - name: Use the signed installer
+        if: env.SIGNPATH_API_TOKEN != ''
+        shell: pwsh
+        run: Copy-Item signed-installer/ua101-setup-windows-x86_64.exe setup/ -Force
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
-            ua101-setup-windows-x86_64.exe
+            setup/ua101-setup-windows-x86_64.exe
             ua101-windows-x86_64.exe
             ua101-panel-windows-x86_64.exe
             ua101-windows-x86_64.zip

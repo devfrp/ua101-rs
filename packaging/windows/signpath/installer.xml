@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "installer": the Inno Setup installer,
+     built from the programs signed with "programs". -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="ua101-setup-windows-x86_64.exe"><authenticode-sign /></pe-file>
+  </zip-file>
+</artifact-configuration>

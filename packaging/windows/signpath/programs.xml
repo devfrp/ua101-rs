@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "programs": the three programs, uploaded
+     at the root of the GitHub artifact by .github/workflows/release.yml. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="ua101.exe"><authenticode-sign /></pe-file>
+    <pe-file path="ua101-panel.exe"><authenticode-sign /></pe-file>
+    <pe-file path="ua101-winusb.exe"><authenticode-sign /></pe-file>
+  </zip-file>
+</artifact-configuration>

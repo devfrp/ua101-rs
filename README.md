@@ -220,6 +220,24 @@ files and `SHA256SUMS` in the GitHub release. A tag with a suffix, such as
 stays on the latest stable release.
 
 
+## Code signing policy
+
+Windows releases are signed so that Windows (SmartScreen, Smart App
+Control) does not block them. Free code signing provided by
+[SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Every signed file is built by the `release.yml` workflow from the tagged
+  source in this repository; nothing built elsewhere is signed.
+- Committers and reviewers: [devfrp](https://github.com/devfrp).
+- Approvers: [devfrp](https://github.com/devfrp).
+- Privacy: these programs send no information to any other networked
+  system. They only talk to the UA-101 over USB.
+
+Until signing is enabled (the `SIGNPATH_API_TOKEN` secret), releases are
+unsigned. The SignPath artifact configurations are in
+`packaging/windows/signpath/`.
+
 ## Legal
 
 This project is an independent reimplementation made for interoperability.
