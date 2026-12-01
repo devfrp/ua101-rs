@@ -78,7 +78,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --locked -p ua101-cli -p ua101-panel
+      - run: cargo build --release --locked -p ua101-cli -p ua101-panel -p ua101-winusb
       - name: Package
         shell: pwsh
         run: |
@@ -86,12 +86,23 @@ jobs:
           Copy-Item target/release/ua101-panel.exe ua101-panel-windows-x86_64.exe
           New-Item -ItemType Directory dist/ua101-windows | Out-Null
           Copy-Item target/release/ua101.exe, target/release/ua101-panel.exe, `
+            target/release/ua101-winusb.exe, `
             packaging/windows/README.md, LICENSE-MIT, LICENSE-APACHE dist/ua101-windows/
           Compress-Archive -Path dist/ua101-windows -DestinationPath ua101-windows-x86_64.zip
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          if (-not ($version -match '^[0-9]')) { $version = "0.0.0" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+            "/DAppVersion=$version" "/DSrc=$PWD\dist\ua101-windows" `
+            "/O$PWD" packaging\windows\ua101.iss
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
+            ua101-setup-windows-x86_64.exe
             ua101-windows-x86_64.exe
             ua101-panel-windows-x86_64.exe
             ua101-windows-x86_64.zip

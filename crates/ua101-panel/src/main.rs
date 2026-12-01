@@ -80,6 +80,13 @@ fn format_db(db: f32) -> String {
 }
 const LOG_LINES: usize = 200;
 
+/// What to do when the unit is found but cannot be opened.
+#[cfg(windows)]
+const DRIVER_HINT: &str =
+    "run \"UA-101: install the USB driver\" from the Start menu to bind WinUSB";
+#[cfg(not(windows))]
+const DRIVER_HINT: &str = "Linux: install the udev rule";
+
 fn main() -> eframe::Result {
     env_logger::init();
     let options = eframe::NativeOptions {
@@ -267,9 +274,7 @@ impl Panel {
                 self.device = Some(Arc::new(d));
                 self.status = "UA-101 found. Press CONNECT to control the mixer.".into();
             }
-            Err(e) => {
-                self.status = format!("Cannot open the UA-101: {e} (Linux: install the udev rule)")
-            }
+            Err(e) => self.status = format!("Cannot open the UA-101: {e} ({})", DRIVER_HINT),
         }
     }
 
@@ -281,7 +286,7 @@ impl Panel {
                 self.status =
                     "Connected. Move a switch on the unit to refresh the device panel.".into();
             }
-            Err(e) => self.status = format!("Cannot open the control port: {e}"),
+            Err(e) => self.status = format!("Cannot open the control port: {e} ({DRIVER_HINT})"),
         }
     }
 

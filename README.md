@@ -15,7 +15,7 @@ Website: <https://devfrp.github.io/ua101-rs/> (source in `site/`).
 
 | Feature                          | Linux | macOS | Windows |
 |----------------------------------|:-----:|:-----:|:-------:|
-| Detection, descriptors           | ✅    | ✅    | ✅ (WinUSB) |
+| Detection, descriptors           | ✅    | ✅    | ✅ (WinUSB, set up by the installer) |
 | Direct monitoring (experimental) | ✅    | ✅    | ✅      |
 | MIDI in/out                      | ✅    | ✅    | ✅      |
 | Audio, 10 outputs / 12 inputs    | ✅ (usbfs) | 🚧 IOKit isoch | 🚧 WinUSB isoch |
@@ -58,10 +58,12 @@ driver from claiming the card), `--uninstall`.
 
 ### Windows
 
-Download `ua101-panel-windows-x86_64.exe` (panel) or
-`ua101-windows-x86_64.exe` (command line) from the
-[releases](https://github.com/devfrp/ua101-rs/releases). You must first bind
-the card to the generic WinUSB driver with Zadig; see
+Download **`ua101-setup-windows-x86_64.exe`** from the
+[releases](https://github.com/devfrp/ua101-rs/releases/latest) and run it,
+with the UA-101 plugged in and switched on. It asks for administrator
+rights, installs the panel and the command-line tool, and binds Windows'
+own WinUSB driver to the unit (no Zadig, nothing downloaded). Audio is not
+available on Windows yet: the panel controls the mixer and MIDI. Details in
 [`packaging/windows/README.md`](packaging/windows/README.md).
 
 ### macOS
@@ -196,11 +198,12 @@ crates/
   ua101-cli        `ua101` binary
   ua101-panel      `ua101-panel` binary (egui): the console, patch bay and
                    dialogs
+  ua101-winusb     Windows: binds the in-box WinUSB driver to the unit
   ua101d           driver daemon: audio bridge to snd-aloop (pure-Rust ALSA
                    ioctls) with clock-drift correction, real-time threads
                    through RealtimeKit, MIDI/mixer control, state mirror,
                    control socket
-packaging/         Linux installer, udev rule, macOS bundle, Windows notes
+packaging/         Linux installer, udev rule, macOS bundle, Windows installer
 docs/protocol.md   USB protocol and evidence
 ```
 

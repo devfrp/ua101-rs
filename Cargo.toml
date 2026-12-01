@@ -6,6 +6,7 @@ members = [
     "crates/ua101-cli",
     "crates/ua101-panel",
     "crates/ua101d",
+    "crates/ua101-winusb",
 ]
 
 [workspace.package]
