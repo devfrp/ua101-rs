@@ -154,14 +154,18 @@ jobs:
         if: env.SIGNPATH_API_TOKEN != ''
         shell: pwsh
         run: Copy-Item signed-installer/ua101-setup-windows-x86_64.exe setup/ -Force
+      # One folder so the artifact holds bare filenames: the publish job runs
+      # sha256sum on its flat artifacts directory and uploads artifacts/*.
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory stage | Out-Null
+          Copy-Item -Path setup/ua101-setup-windows-x86_64.exe, ua101-windows-x86_64.exe, `
+            ua101-panel-windows-x86_64.exe, ua101-windows-x86_64.zip -Destination stage/
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: |
-            setup/ua101-setup-windows-x86_64.exe
-            ua101-windows-x86_64.exe
-            ua101-panel-windows-x86_64.exe
-            ua101-windows-x86_64.zip
+          path: stage/
 
   macos:
     name: macos (universal)
