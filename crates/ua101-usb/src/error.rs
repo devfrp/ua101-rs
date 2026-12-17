@@ -24,6 +24,9 @@ pub enum Error {
     Unsupported(&'static str),
     #[error("the device was disconnected")]
     Disconnected,
+    #[cfg(target_os = "windows")]
+    #[error("Windows USB error: {0}")]
+    Windows(String),
     #[error("the streaming thread panicked")]
     ThreadPanicked,
 }

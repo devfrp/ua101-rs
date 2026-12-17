@@ -15,21 +15,25 @@ Website: <https://devfrp.github.io/ua101-rs/> (source in `site/`).
 
 | Feature                          | Linux | macOS | Windows |
 |----------------------------------|:-----:|:-----:|:-------:|
-| Detection, descriptors           | ✅    | ✅    | ✅ (WinUSB, set up by the installer) |
-| Direct monitoring (experimental) | ✅    | ✅    | ✅      |
+| Detection, descriptors           | ✅    | ✅    | ✅ (UsbDk) |
+| Direct monitoring (experimental) | 🚧    | 🚧    | 🚧      |
 | MIDI in/out                      | ✅    | ✅    | ✅      |
-| Audio, 10 outputs / 12 inputs    | ✅ (usbfs) | 🚧 IOKit isoch | 🚧 WinUSB isoch |
+| Audio, 10 outputs / 12 inputs    | ✅ (usbfs) | 🚧 IOKit isoch | ✅ (UsbDk) |
 | System audio device (`ua101d` driver daemon) | ✅ PipeWire/ALSA, 10 out / 12 in | 🚧 | 🚧 |
 | Mixer / device panel (Roland SysEx)           | ✅ (addresses partly inferred) | ✅ | ✅ |
-| Level meters (inputs, outputs, MONITOR OUT)   | ✅ (`ua101d`) | 🚧 | 🚧 |
+| Level meters (inputs, outputs, MONITOR OUT)   | ✅ (`ua101d`) | 🚧 | ✅ (panel) |
 | Real-time audio threads (RealtimeKit)         | ✅ | – | – |
 | Patch bay with virtual cables (`ua101d`)      | 🧪 | 🚧 | 🚧 |
 
 ✅ implemented · 🧪 implemented, not yet verified on hardware · 🚧 to do. On Linux, playback and 12-channel recording
 through `ua101d` and PipeWire have been verified on a real unit at 44.1 kHz
-(bit-exact levels), with no glitch under CPU load since v0.2.0. The other
-rate positions and some mixer addresses (SOLO, the unit's own patch bay)
-are still to be verified (see *Open questions* in `docs/protocol.md`).
+(bit-exact levels), with no glitch under CPU load since v0.2.0. On Windows,
+playback and 12-channel recording were verified on the same unit at
+44.1 kHz through UsbDk. Direct monitoring is not available yet: the request
+inferred from Roland's driver stalls the unit (see *Direct monitoring* in
+`docs/protocol.md`). The other rate positions and some mixer addresses
+(SOLO, the unit's own patch bay) are still to be verified (see *Open
+questions* in `docs/protocol.md`).
 
 ## Installation
 
@@ -61,9 +65,12 @@ driver from claiming the card), `--uninstall`.
 Download **`ua101-setup-windows-x86_64.exe`** from the
 [releases](https://github.com/devfrp/ua101-rs/releases/latest) and run it,
 with the UA-101 plugged in and switched on. It asks for administrator
-rights, installs the panel and the command-line tool, and binds Windows'
-own WinUSB driver to the unit (no Zadig, nothing downloaded). Audio is not
-available on Windows yet: the panel controls the mixer and MIDI. Details in
+rights once, installs the panel and the command-line tool, and installs
+the bundled **UsbDk** driver that gives them access to the unit (nothing
+is downloaded).
+
+Without the installer: download `ua101-windows-x86_64.exe` and run
+`ua101-windows-x86_64.exe install-driver` once. Details in
 [`packaging/windows/README.md`](packaging/windows/README.md).
 
 ### macOS
@@ -166,9 +173,9 @@ ua101 info --raw                    # formats, endpoints, raw descriptor
 ua101 monitor on --input 1          # direct monitoring of input 1
 ua101 midi-in --seconds 30          # print incoming MIDI
 ua101 midi-out 90 3c 64             # send a Note On
-ua101 tone --output 1 --freq 1000   # test tone (Linux)
-ua101 play file.wav --output 3      # play on outputs 3 and up (Linux)
-ua101 record take.wav --seconds 60  # record all 12 inputs (Linux)
+ua101 tone --output 1 --freq 1000   # test tone
+ua101 play file.wav --output 3      # play on outputs 3 and up
+ua101 record take.wav --seconds 60  # record all 12 inputs
 ```
 
 The sample rate is set with the switch on the unit. The driver reads it
@@ -193,12 +200,12 @@ headers.
 crates/
   ua101-protocol   no_std, no dependencies: descriptors, sample format,
                    packet sizing, vendor request, USB-MIDI
-  ua101-usb        driver: nusb (control, bulk) + one isochronous backend per OS
-                   (Linux: usbfs), full-duplex engine with ring buffers
-  ua101-cli        `ua101` binary
+  ua101-usb        driver: control, bulk and one isochronous backend per OS
+                   (Linux: usbfs, Windows: UsbDk), full-duplex engine with
+                   ring buffers
+  ua101-cli        `ua101` binary (embeds the UsbDk installer on Windows)
   ua101-panel      `ua101-panel` binary (egui): the console, patch bay and
                    dialogs
-  ua101-winusb     Windows: binds the in-box WinUSB driver to the unit
   ua101d           driver daemon: audio bridge to snd-aloop (pure-Rust ALSA
                    ioctls) with clock-drift correction, real-time threads
                    through RealtimeKit, MIDI/mixer control, state mirror,
@@ -242,7 +249,9 @@ unsigned. The SignPath artifact configurations are in
 
 This project is an independent reimplementation made for interoperability.
 It neither contains nor redistributes any Roland files: the original driver
-packages are excluded from the repository. "Roland", "EDIROL" and "UA-101"
+packages are excluded from the repository. On Windows it bundles the
+unmodified UsbDk installer (Apache-2.0, see
+`crates/ua101-cli/assets/UsbDk-NOTICE.txt`). "Roland", "EDIROL" and "UA-101"
 are trademarks of Roland Corporation, which is not affiliated with this
 project.
 

@@ -42,7 +42,8 @@ enum Command {
         raw: bool,
     },
     /// Switch direct (hardware) input monitoring. Experimental: the request
-    /// encoding is inferred from Roland's ASIO driver.
+    /// encoding is inferred from Roland's ASIO driver and stalls the unit
+    /// tested, so this usually fails.
     Monitor {
         state: OnOff,
         /// Input number (1-based). All inputs when omitted.
@@ -81,20 +82,20 @@ enum Command {
         #[arg(required = true)]
         data: Vec<String>,
     },
-    /// Record every input to a 24-bit WAV file (Linux).
+    /// Record every input to a 24-bit WAV file.
     Record {
         output: PathBuf,
         #[arg(long, default_value_t = 10.0)]
         seconds: f64,
     },
-    /// Play a WAV file (16/24/32-bit integer or 32-bit float) (Linux).
+    /// Play a WAV file (16/24/32-bit integer or 32-bit float).
     Play {
         input: PathBuf,
         /// First output the file's channel 1 goes to (1-based).
         #[arg(long, default_value_t = 1)]
         output: u8,
     },
-    /// Play a sine test tone (Linux).
+    /// Play a sine test tone.
     Tone {
         #[arg(long, default_value_t = 440.0)]
         freq: f64,
@@ -107,6 +108,12 @@ enum Command {
         #[arg(long)]
         output: Option<u8>,
     },
+    /// Install the UsbDk driver that gives this tool access to the UA-101 on
+    /// Windows. Bundled in this executable (UsbDk is Apache-2.0, from
+    /// https://github.com/daynix/UsbDk); Windows asks for administrator
+    /// approval once.
+    #[cfg(windows)]
+    InstallDriver,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -138,6 +145,8 @@ fn main() -> Result<()> {
             level,
             output,
         } => tone(&open(cli.device)?, freq, seconds, level, output),
+        #[cfg(windows)]
+        Command::InstallDriver => install_driver(),
     }
 }
 
@@ -146,9 +155,59 @@ fn open(index: usize) -> Result<Ua101> {
     let Some(info) = devices.into_iter().nth(index) else {
         bail!("no UA-101 found (USB 0582:007d). Is it connected and powered?");
     };
-    Ua101::open(info).context(
-        "cannot open the UA-101. On Linux, install the udev rule (see packaging/linux/60-ua101.rules)",
-    )
+    #[cfg(windows)]
+    const HINT: &str = "cannot open the UA-101. Run `ua101 install-driver` once to install UsbDk";
+    #[cfg(target_os = "linux")]
+    const HINT: &str = "cannot open the UA-101. On Linux, install the udev rule \
+                        (see packaging/linux/60-ua101.rules)";
+    #[cfg(not(any(windows, target_os = "linux")))]
+    const HINT: &str = "cannot open the UA-101";
+    Ua101::open(info).context(HINT)
+}
+
+/// UsbDk 1.0.22 x64 installer, bundled so no download is needed. UsbDk is
+/// licensed under Apache-2.0 (see `assets/UsbDk-NOTICE.txt`); the MSI is
+/// redistributed unmodified from
+/// <https://github.com/daynix/UsbDk/releases/tag/v1.00-22>.
+#[cfg(windows)]
+const USBDK_MSI: &[u8] = include_bytes!("../assets/UsbDk_1.0.22_x64.msi");
+
+#[cfg(windows)]
+fn usbdk_installed() -> bool {
+    let exists = |var: &str, rel: &str| {
+        std::env::var_os(var)
+            .map(|dir| PathBuf::from(dir).join(rel).exists())
+            .unwrap_or(false)
+    };
+    exists("ProgramFiles", r"UsbDk Runtime Library\UsbDkHelper.dll")
+        || exists("SystemRoot", r"System32\UsbDkHelper.dll")
+}
+
+#[cfg(windows)]
+fn install_driver() -> Result<()> {
+    if usbdk_installed() {
+        println!("UsbDk is already installed.");
+        return Ok(());
+    }
+    let path = std::env::temp_dir().join("UsbDk_1.0.22_x64.msi");
+    std::fs::write(&path, USBDK_MSI).context("cannot write the UsbDk installer to %TEMP%")?;
+    println!("Installing UsbDk 1.0.22 (Apache-2.0, https://github.com/daynix/UsbDk).");
+    println!("Windows asks for administrator approval once.");
+    let status = std::process::Command::new("msiexec.exe")
+        .arg("/i")
+        .arg(&path)
+        .arg("/qb")
+        .status()
+        .context("cannot start msiexec.exe")?;
+    let _ = std::fs::remove_file(&path);
+    match status.code() {
+        Some(0) => {}
+        // ERROR_SUCCESS_REBOOT_REQUIRED: the MSI installed fine.
+        Some(3010) => println!("UsbDk installed; Windows asks for a reboot before it is active."),
+        code => bail!("the UsbDk installer failed (msiexec exit code {code:?})"),
+    }
+    println!("UsbDk installed. Unplug and replug the UA-101, then run `ua101 list`.");
+    Ok(())
 }
 
 fn list() -> Result<()> {

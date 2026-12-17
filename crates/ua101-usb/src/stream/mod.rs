@@ -26,6 +26,8 @@ use crate::{Error, Result, Ua101};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
 
 /// Most output channels a [`Patchbay`] can route.
 pub const PATCHBAY_OUTPUTS: usize = 32;
@@ -318,7 +320,7 @@ pub(crate) fn start(
     capture: StreamFormat,
     config: StreamConfig,
 ) -> Result<DuplexStream> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let ring_samples_cap = config.ring_frames * capture.channels.max(1) as usize;
         let ring_samples_play = config.ring_frames * playback.channels.max(1) as usize;
@@ -327,7 +329,19 @@ pub(crate) fn start(
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
 
+        #[cfg(target_os = "linux")]
         let engine = linux::Engine::new(
+            device,
+            playback,
+            capture,
+            &config,
+            cap_tx,
+            play_rx,
+            stop.clone(),
+            counters.clone(),
+        )?;
+        #[cfg(target_os = "windows")]
+        let engine = windows::Engine::new(
             device,
             playback,
             capture,
@@ -350,10 +364,11 @@ pub(crate) fn start(
             capture_format: capture,
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
+        let _ = (device, playback, capture, config);
         Err(Error::Unsupported(
-            "isochronous streaming is only implemented for Linux (usbfs) so far",
+            "isochronous streaming is not implemented for this platform yet",
         ))
     }
 }

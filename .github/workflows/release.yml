@@ -82,13 +82,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --locked -p ua101-cli -p ua101-panel -p ua101-winusb
+      - run: cargo build --release --locked -p ua101-cli -p ua101-panel
       - name: Collect programs
         shell: pwsh
         run: |
           New-Item -ItemType Directory bin | Out-Null
-          Copy-Item target/release/ua101.exe, target/release/ua101-panel.exe, `
-            target/release/ua101-winusb.exe bin/
+          Copy-Item target/release/ua101.exe, target/release/ua101-panel.exe bin/
       - name: Upload programs for signing
         id: unsigned-programs
         if: env.SIGNPATH_API_TOKEN != ''
@@ -118,8 +117,9 @@ jobs:
           Copy-Item bin/ua101.exe ua101-windows-x86_64.exe
           Copy-Item bin/ua101-panel.exe ua101-panel-windows-x86_64.exe
           New-Item -ItemType Directory dist/ua101-windows | Out-Null
-          Copy-Item bin/ua101.exe, bin/ua101-panel.exe, bin/ua101-winusb.exe, `
-            packaging/windows/README.md, LICENSE-MIT, LICENSE-APACHE dist/ua101-windows/
+          Copy-Item bin/ua101.exe, bin/ua101-panel.exe, `
+            packaging/windows/README.md, crates/ua101-cli/assets/UsbDk-NOTICE.txt, `
+            LICENSE-MIT, LICENSE-APACHE dist/ua101-windows/
           Compress-Archive -Path dist/ua101-windows -DestinationPath ua101-windows-x86_64.zip
       - name: Installer (Inno Setup)
         shell: pwsh

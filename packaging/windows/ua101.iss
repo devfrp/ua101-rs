@@ -3,8 +3,7 @@
 ;
 ;   iscc /DAppVersion=0.2.0 /DSrc=dist\win packaging\windows\ua101.iss
 ;
-; Src holds ua101-panel.exe, ua101.exe, ua101-winusb.exe, README.md and the
-; licences.
+; Src holds ua101-panel.exe, ua101.exe, README.md and the licences.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -37,15 +36,14 @@ LicenseFile={#Src}\LICENSE-MIT
 [Files]
 Source: "{#Src}\ua101-panel.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\ua101.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Src}\ua101-winusb.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Src}\UsbDk-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\UA-101 Panel"; Filename: "{app}\ua101-panel.exe"
-Name: "{group}\UA-101: install the USB driver"; Filename: "{app}\ua101-winusb.exe"
-Name: "{group}\UA-101: remove the USB driver"; Filename: "{app}\ua101-winusb.exe"; Parameters: "--unbind"
+Name: "{group}\UA-101: install the USB driver (UsbDk)"; Filename: "{app}\ua101.exe"; Parameters: "install-driver"
 Name: "{group}\Uninstall UA-101 Panel"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\UA-101 Panel"; Filename: "{app}\ua101-panel.exe"; Tasks: desktopicon
 
@@ -53,10 +51,6 @@ Name: "{autodesktop}\UA-101 Panel"; Filename: "{app}\ua101-panel.exe"; Tasks: de
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Run]
-; Binds Windows' own WinUSB driver to the UA-101 if it is plugged in;
-; otherwise it says how to do it later from the Start menu.
-Filename: "{app}\ua101-winusb.exe"; Parameters: "--quiet"; StatusMsg: "Installing the USB driver for the UA-101..."; Flags: waituntilterminated
+; Installs UsbDk (bundled in ua101.exe) so the programs can open the unit.
+Filename: "{app}\ua101.exe"; Parameters: "install-driver"; StatusMsg: "Installing the UsbDk USB driver..."; Flags: waituntilterminated
 Filename: "{app}\ua101-panel.exe"; Description: "Start the UA-101 Panel"; Flags: nowait postinstall skipifsilent
-
-[UninstallRun]
-Filename: "{app}\ua101-winusb.exe"; Parameters: "--unbind --quiet"; RunOnceId: "UnbindUA101"; Flags: waituntilterminated

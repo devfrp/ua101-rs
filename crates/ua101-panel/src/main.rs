@@ -82,8 +82,7 @@ const LOG_LINES: usize = 200;
 
 /// What to do when the unit is found but cannot be opened.
 #[cfg(windows)]
-const DRIVER_HINT: &str =
-    "run \"UA-101: install the USB driver\" from the Start menu to bind WinUSB";
+const DRIVER_HINT: &str = "install UsbDk with `ua101 install-driver` (or reinstall UA-101 Panel)";
 #[cfg(not(windows))]
 const DRIVER_HINT: &str = "Linux: install the udev rule";
 
@@ -662,8 +661,8 @@ impl Panel {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                if !cfg!(target_os = "linux") {
-                    ui.label("Audio streaming is only available on Linux for now.");
+                if !cfg!(any(target_os = "linux", windows)) {
+                    ui.label("Audio streaming is not available on this platform yet.");
                     return;
                 }
                 ui.add_enabled_ui(self.tone.is_none(), |ui| {

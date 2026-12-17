@@ -273,12 +273,13 @@ gets the daemon's state.
   - sub-command 11 (`00 00 00 02`): all-zero arguments.
   - sub-command 12 (`00 00 n 03`): only `n` set (`0x140002c90`).
 
-## Direct monitoring (inferred)
+## Direct monitoring (inferred, unverified)
 
-The ASIO driver (`RDAS1049.DLL`, `0x1800014af` and `0x180001531`) calls
-`DeviceIoControl(0x222144)` with a 28-byte buffer. The kernel driver's IOCTL
-dispatcher (jump table at `0x40c32`, case at `0x410c4`) takes the 16-bit
-word at offset 4 of that buffer and sends (`0x42220`, `0x3e560`, `0x377a0`):
+The ASIO driver of the Windows 10 package (`RDAS1049.DLL`, `0x1800014af`
+and `0x180001531`) calls `DeviceIoControl(0x222144)` with a 28-byte
+buffer. The kernel driver's IOCTL dispatcher (jump table at `0x40c32`,
+case at `0x410c4`) takes the 16-bit word at offset 4 of that buffer and
+sends (`0x42220`, `0x3e560`, `0x377a0`):
 
 ```
 URB_FUNCTION_VENDOR_DEVICE (0x17), host-to-device
@@ -288,8 +289,17 @@ bRequest = 0x02, wValue = <word>, wIndex = 0, wLength = 0
 The ASIO DLL builds the word as `(state == 1 ? 0x8000 : 0) | ((channel + 1) & 0x7fff)`
 for one channel, or `0x8000` / `0x0000` with no channel bits for all
 channels at once. The registry setting `AsioMonitor` read by the kernel
-driver suggests this is ASIO direct monitoring. The effect on the hardware
-has not been verified.
+driver suggests this is ASIO direct monitoring.
+
+**Observed on hardware (2026-12):** sending this request to a UA-101 at
+44.1 kHz stalls the endpoint (`bRequest = 0x02`, `wValue = 0x8000` or
+with channel bits, device-recipient OUT). The encoding above therefore
+did not match what the unit accepts; it is kept here only as a record of
+what the Windows 10 driver did. The WinXP driver (v1.0.2, the only one
+still on Roland's site) does not contain the `0x2221xx` IOCTL literals at
+all, so no alternative encoding could be recovered from it. The direct
+monitor request stays unimplemented in `ua101-usb`; the CLI `monitor`
+command reports the stall instead of pretending success on Windows.
 
 ## Driver IOCTLs (observed, static)
 
@@ -313,7 +323,8 @@ device directly; the others manage driver-side buffers and state.
 
 ## Open questions
 
-- [ ] Confirm the direct-monitor request on hardware and find out whether
+- [ ] Find the direct-monitor request that the unit actually accepts (the
+      Windows 10 driver's encoding stalls; see above) and whether
       monitoring has a level or pan component (the 28-byte IOCTL buffer
       holds more than the word that is sent).
 - [ ] Find out how the control panel's patch bay and "Load/Store Memory of

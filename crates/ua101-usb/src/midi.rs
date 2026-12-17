@@ -1,9 +1,13 @@
 use std::time::Duration;
 
+#[cfg(not(target_os = "windows"))]
 use nusb::{
     Endpoint, Interface, MaybeFuture,
     transfer::{Buffer, Bulk, In, Out, TransferError},
 };
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
+
 use ua101_protocol::{
     INTF_MIDI,
     descriptors::{Direction, find_bulk_endpoint},
@@ -15,12 +19,25 @@ use crate::Result;
 
 /// The UA-101 MIDI port (one USB-MIDI cable in each direction).
 pub struct MidiPort {
+    #[cfg(not(target_os = "windows"))]
     device: nusb::Device,
     // Option so Drop can release the interface before handing it back to
     // the kernel driver.
+    #[cfg(not(target_os = "windows"))]
     interface: Option<Interface>,
+    #[cfg(not(target_os = "windows"))]
     out_ep: Option<Endpoint<Bulk, Out>>,
+    #[cfg(not(target_os = "windows"))]
     in_ep: Option<Endpoint<Bulk, In>>,
+    #[cfg(target_os = "windows")]
+    device: Arc<crate::windows::Device>,
+    #[cfg(target_os = "windows")]
+    out_addr: u8,
+    #[cfg(target_os = "windows")]
+    in_addr: u8,
+    /// Size of one bulk IN packet on the MIDI endpoint.
+    #[cfg(target_os = "windows")]
+    in_len: usize,
     encoders: [Encoder; 2],
     /// Bytes received on the control cable that have not formed a complete
     /// SysEx message yet.
@@ -28,6 +45,7 @@ pub struct MidiPort {
 }
 
 impl MidiPort {
+    #[cfg(not(target_os = "windows"))]
     pub(crate) fn open(device: &nusb::Device, config: &[u8]) -> Result<Self> {
         let out_addr = find_bulk_endpoint(config, INTF_MIDI, Direction::Out)?.address;
         let in_addr = find_bulk_endpoint(config, INTF_MIDI, Direction::In)?.address;
@@ -39,6 +57,20 @@ impl MidiPort {
             interface: Some(interface),
             out_ep: Some(out_ep),
             in_ep: Some(in_ep),
+            encoders: [Encoder::new(0), Encoder::new(CONTROL_CABLE)],
+            control_rx: Vec::new(),
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn open(device: &Arc<crate::windows::Device>, config: &[u8]) -> Result<Self> {
+        let out = find_bulk_endpoint(config, INTF_MIDI, Direction::Out)?;
+        let input = find_bulk_endpoint(config, INTF_MIDI, Direction::In)?;
+        Ok(Self {
+            device: Arc::clone(device),
+            out_addr: out.address,
+            in_addr: input.address,
+            in_len: (input.max_packet_size as usize).max(4),
             encoders: [Encoder::new(0), Encoder::new(CONTROL_CABLE)],
             control_rx: Vec::new(),
         })
@@ -73,28 +105,40 @@ impl MidiPort {
     }
 
     fn send_packets_raw(&mut self, bytes: Vec<u8>, timeout: Duration) -> Result<()> {
-        let ep = self.out_ep.as_mut().expect("endpoint present until drop");
-        let completion = ep.transfer_blocking(Buffer::from(bytes), timeout);
-        completion.into_result()?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            let ep = self.out_ep.as_mut().expect("endpoint present until drop");
+            let completion = ep.transfer_blocking(Buffer::from(bytes), timeout);
+            completion.into_result()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.device.bulk_out(self.out_addr, &bytes, timeout)?;
+        }
         Ok(())
     }
 
     /// Waits up to `timeout` for incoming event packets. Returns an empty
     /// vector on timeout.
     pub fn receive_packets(&mut self, timeout: Duration) -> Result<Vec<EventPacket>> {
-        let ep = self.in_ep.as_mut().expect("endpoint present until drop");
-        let len = ep.max_packet_size().max(4);
-        let completion = ep.transfer_blocking(Buffer::new(len), timeout);
-        let buf = match completion.into_result() {
-            Ok(buf) => buf,
-            Err(TransferError::Cancelled) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(buf
-            .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
-            .filter(|p| decode_packet(p).is_some())
-            .collect())
+        #[cfg(not(target_os = "windows"))]
+        {
+            let ep = self.in_ep.as_mut().expect("endpoint present until drop");
+            let len = ep.max_packet_size().max(4);
+            let completion = ep.transfer_blocking(Buffer::new(len), timeout);
+            let buf = match completion.into_result() {
+                Ok(buf) => buf,
+                Err(TransferError::Cancelled) => return Ok(Vec::new()),
+                Err(e) => return Err(e.into()),
+            };
+            Ok(decode_packets(&buf))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut buf = vec![0u8; self.in_len];
+            let n = self.device.bulk_in(self.in_addr, &mut buf, timeout)?;
+            Ok(decode_packets(&buf[..n]))
+        }
     }
 
     /// Waits up to `timeout` for MIDI bytes from the external MIDI IN port
@@ -189,6 +233,15 @@ impl MidiPort {
     }
 }
 
+fn decode_packets(bytes: &[u8]) -> Vec<EventPacket> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .filter(|p| decode_packet(p).is_some())
+        .collect()
+}
+
+#[cfg(not(target_os = "windows"))]
 impl Drop for MidiPort {
     fn drop(&mut self) {
         // Release the endpoints and the interface first, then give the

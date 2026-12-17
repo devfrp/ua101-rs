@@ -4,55 +4,49 @@
 
 Download **`ua101-setup-windows-x86_64.exe`** from the
 [releases](https://github.com/devfrp/ua101-rs/releases/latest) and run it.
-It asks for administrator rights, then:
+It asks for administrator rights once, then:
 
-- installs the panel (`ua101-panel.exe`), the command-line tool
-  (`ua101.exe`) and the driver tool (`ua101-winusb.exe`) in
-  `Program Files\UA-101`, with Start menu shortcuts;
-- binds Windows' own **WinUSB** driver to the UA-101 if it is plugged in.
+- installs the panel (`ua101-panel.exe`) and the command-line tool
+  (`ua101.exe`) in `Program Files\UA-101`, with Start menu shortcuts;
+- installs **UsbDk**, the USB driver the programs need (bundled in
+  `ua101.exe`, nothing is downloaded).
 
-Plug the UA-101 in and switch it on before you run the installer. If it was
-not plugged in, run **UA-101: install the USB driver** from the Start menu
-later.
+No separate installer is required: `ua101-windows-x86_64.exe` alone is
+enough. Run `ua101 install-driver` once (one administrator prompt), plug
+the UA-101 in and switch it on.
 
-Uninstalling from *Settings › Apps* removes the programs and the WinUSB
-binding.
+## The USB driver: UsbDk
 
-## How the driver binding works
+A user-space program cannot stream isochronous audio through WinUSB:
+`WinUsb_WriteIsochPipe` sends `MaximumBytesPerInterval` bytes per packet,
+while the UA-101 needs packets of 0 to 7 frames at 44.1 kHz (and 0 to 8 at
+88.2 kHz), sized from the previous packet's feedback. UsbDk
+(<https://github.com/daynix/UsbDk>) detaches the unit from its Windows
+driver and gives this program direct access to its endpoints, control
+requests, MIDI and isochronous streams.
 
-A user-space driver talks to the device through Microsoft's generic WinUSB
-driver, which is part of Windows (8 and later): nothing is downloaded and
-no certificate is installed. The UA-101 declares a vendor-specific class
-for the whole device, so Windows sees it as one device,
-`USB\VID_0582&PID_007D`, not one device per interface.
+`ua101 install-driver` extracts the UsbDk 1.0.22 x64 MSI bundled in
+`ua101.exe` and runs it; Windows asks for administrator approval once.
+UsbDk is licensed under Apache-2.0; the MSI is redistributed unmodified
+from the official release, and `UsbDk-NOTICE.txt` records its origin and
+SHA-256.
 
-`ua101-winusb.exe` does what Device Manager does when you pick
-*Universal Serial Bus devices › WinUSB Device* for the UA-101 by hand. It
-logs what it did to `%ProgramData%\ua101\ua101-winusb.log`.
-
-```text
-ua101-winusb            bind WinUSB to the UA-101
-ua101-winusb --unbind   remove the binding (Windows forgets the device)
-```
-
-If the binding fails, the log says why. You can then bind it by hand:
-Device Manager › the UA-101 › *Update driver* › *Browse my computer* ›
-*Let me pick* › *Universal Serial Bus devices* › *WinUSB Device*, or with
-[Zadig](https://zadig.akeo.ie/) (*Options › List All Devices*, select the
-UA-101, **WinUSB**, *Replace Driver*).
-
-Roland's own driver and WinUSB cannot be used at the same time. To go back
-to Roland's driver, run **UA-101: remove the USB driver** and reinstall
-Roland's package.
+Uninstalling the panel leaves UsbDk installed, since other tools may use
+it. To remove it, uninstall *UsbDk* from *Settings › Apps*.
 
 ## What works on Windows
 
-| Feature                     | Status                                         |
-|-----------------------------|------------------------------------------------|
-| Detection, descriptors      | yes                                            |
-| Mixer, device panel         | yes                                            |
-| Direct monitor (vendor req) | yes (request encoding inferred)                |
-| MIDI in/out (bulk)          | yes                                            |
-| Audio streaming             | not yet: needs the WinUSB isochronous backend  |
+| Feature                     | Status                                                   |
+|-----------------------------|----------------------------------------------------------|
+| Detection, descriptors      | yes                                                      |
+| Mixer, device panel         | yes                                                      |
+| Direct monitor (vendor req) | no: the inferred request stalls the unit (see `docs/protocol.md`) |
+| MIDI in/out (bulk)          | yes                                                      |
+| Audio streaming             | yes: 10 outputs, 12 inputs, with `ua101` and `ua101-panel` |
+| Windows sound device        | no: applications cannot select the unit yet              |
 
-The UA-101 does not appear as a Windows sound device yet.
+The UA-101 does not appear as a Windows sound card: Windows offers no
+user-space API for isochronous USB audio, so `ua101` and `ua101-panel`
+open the unit directly. Play a WAV file with `ua101 play file.wav`, record
+all inputs with `ua101 record take.wav`, or use the panel's test tone and
+meters.
