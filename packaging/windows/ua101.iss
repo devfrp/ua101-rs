@@ -41,9 +41,15 @@ Source: "{#Src}\UsbDk-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; Up to v0.3.0 the icon name below contained a colon, which Windows does not
+; allow in a file name: the shortcut was stored as an extensionless "UA-101"
+; file. Remove it on upgrade.
+Type: files; Name: "{group}\UA-101"
+
 [Icons]
 Name: "{group}\UA-101 Panel"; Filename: "{app}\ua101-panel.exe"
-Name: "{group}\UA-101: install the USB driver (UsbDk)"; Filename: "{app}\ua101.exe"; Parameters: "install-driver"
+Name: "{group}\UA-101 USB driver (UsbDk)"; Filename: "{app}\ua101.exe"; Parameters: "install-driver"
 Name: "{group}\Uninstall UA-101 Panel"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\UA-101 Panel"; Filename: "{app}\ua101-panel.exe"; Tasks: desktopicon
 
