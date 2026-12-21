@@ -163,7 +163,10 @@ The routing runs in `ua101d`'s USB engine, which keeps about 8 ms of
 playback queued. It is saved in `~/.local/state/ua101d/patchbay.txt`.
 Scripts can also use it through the socket: `route OUT IN`, `patch on|off|clear`.
 This patch bay is software only. The unit's own patch bay (sub-command 20)
-is routed per channel pair and is not written yet.
+is routed per channel pair; the CLI reads and writes it with
+`ua101 patch-bay get` / `ua101 patch-bay set group pair source`. The
+byte layout is confirmed on hardware (write and read-back round-trip);
+the meaning of the source codes is still inferred from the control panel.
 
 ## Usage
 
@@ -171,6 +174,8 @@ is routed per channel pair and is not written yet.
 ua101 list                          # connected units
 ua101 info --raw                    # formats, endpoints, raw descriptor
 ua101 monitor on --input 1          # direct monitoring of input 1
+ua101 patch-bay get                 # the unit's hardware patch bay
+ua101 patch-bay set 0 0 2           # route group 0, pair 0 to source 2
 ua101 midi-in --seconds 30          # print incoming MIDI
 ua101 midi-out 90 3c 64             # send a Note On
 ua101 tone --output 1 --freq 1000   # test tone

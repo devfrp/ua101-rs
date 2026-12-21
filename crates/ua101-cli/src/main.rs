@@ -9,9 +9,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use ua101_usb::{
-    StreamConfig, Ua101, list_devices,
+    MidiPort, StreamConfig, Ua101, list_devices,
     protocol::{
         descriptors::StreamFormat,
+        mixer::{
+            self, BLOCK_ADDRESS, BLOCK_SIZE, PATCH_BAY_GROUPS, PATCH_BAY_PAIRS, PATCH_BAY_SOURCES,
+            patch_bay_source,
+        },
         monitor::MonitorTarget,
         pcm::{S24_MAX, f32_to_s24, s16_to_s24},
     },
@@ -82,6 +86,14 @@ enum Command {
         #[arg(required = true)]
         data: Vec<String>,
     },
+    /// The unit's hardware patch bay: what each OUTPUT pair listens to.
+    /// The byte layout is confirmed on hardware; the meaning of the source
+    /// codes is inferred from the Windows control panel (see
+    /// `docs/protocol.md`).
+    PatchBay {
+        #[command(subcommand)]
+        action: PatchBayAction,
+    },
     /// Record every input to a 24-bit WAV file.
     Record {
         output: PathBuf,
@@ -122,6 +134,29 @@ enum OnOff {
     Off,
 }
 
+/// What to do with the unit's hardware patch bay: show the routing (`get`)
+/// or route one output pair to a source (`set`).
+#[derive(Subcommand)]
+enum PatchBayAction {
+    /// Show the routing of every output pair, read from the unit's mixer
+    /// block (the observed RQ1 path).
+    Get,
+    /// Route one output pair to a source. The unit does not acknowledge
+    /// writes, so the value is verified afterwards by reading the block
+    /// back through the observed RQ1 path. The byte layout is confirmed
+    /// on hardware; the meaning of the codes is inferred from the Windows
+    /// control panel (see `docs/protocol.md`).
+    Set {
+        /// Group to write, 0–2.
+        group: u8,
+        /// Output pair within the group, 0–4: 1-2, 3-4, 5-6, 7-8, 9-10.
+        pair: u8,
+        /// Source code, 0–11; see the tables in `docs/protocol.md` for what
+        /// each code routes.
+        source: u8,
+    },
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let cli = Cli::parse();
@@ -137,6 +172,7 @@ fn main() -> Result<()> {
             timeout_ms,
         } => param_read(&open(cli.device)?, &address, size, timeout_ms),
         Command::ParamWrite { address, data } => param_write(&open(cli.device)?, &address, &data),
+        Command::PatchBay { action } => patch_bay(&open(cli.device)?, action),
         Command::Record { output, seconds } => record(&open(cli.device)?, &output, seconds),
         Command::Play { input, output } => play(&open(cli.device)?, &input, output),
         Command::Tone {
@@ -348,6 +384,78 @@ fn param_write(dev: &Ua101, address: &str, data: &[String]) -> Result<()> {
     let mut port = dev.open_midi()?;
     port.write_parameters(address, &data)?;
     println!("wrote {} at {}", hex(&data), hex(&address));
+    Ok(())
+}
+
+/// Reads the 256-byte mixer block over the control cable, picking the reply
+/// that starts at `BLOCK_ADDRESS`. Fails when the unit does not answer with a
+/// full block.
+fn read_mixer_block(port: &mut MidiPort) -> Result<Vec<u8>> {
+    let replies =
+        port.read_parameters(BLOCK_ADDRESS, BLOCK_SIZE as u32, Duration::from_millis(500))?;
+    for (addr, data) in replies {
+        if addr == BLOCK_ADDRESS && data.len() >= BLOCK_SIZE {
+            return Ok(data);
+        }
+    }
+    bail!("the unit did not answer the mixer block request")
+}
+
+/// The unit's hardware patch bay, mirrored in the mixer block (bytes `07`–`15`).
+/// `get` reads the block back through the observed RQ1 path; `set` sends the
+/// sub-command 20 DT1 and verifies it by reading the block back. The byte
+/// layout is confirmed on hardware (write + read-back round-trip); the
+/// meaning of the source codes is inferred from the Windows control panel,
+/// so `set` reports what the unit actually reads back instead of claiming
+/// success.
+fn patch_bay(dev: &Ua101, action: PatchBayAction) -> Result<()> {
+    let mut port = dev.open_midi()?;
+    match action {
+        PatchBayAction::Get => {
+            let block = read_mixer_block(&mut port)?;
+            println!(
+                "hardware patch bay (codes inferred from the control panel, see docs/protocol.md):"
+            );
+            for group in 0..PATCH_BAY_GROUPS as u8 {
+                for pair in 0..PATCH_BAY_PAIRS as u8 {
+                    let source = patch_bay_source(&block, group, pair)
+                        .context("the mixer block is too small for the patch bay")?;
+                    println!("  group {group}, pair {pair} -> source {source}");
+                }
+            }
+        }
+        PatchBayAction::Set {
+            group,
+            pair,
+            source,
+        } => {
+            if group >= PATCH_BAY_GROUPS as u8 {
+                bail!("group must be 0..={}", PATCH_BAY_GROUPS - 1);
+            }
+            if pair >= PATCH_BAY_PAIRS as u8 {
+                bail!("pair must be 0..={}", PATCH_BAY_PAIRS - 1);
+            }
+            if source >= PATCH_BAY_SOURCES as u8 {
+                bail!("source must be 0..={}", PATCH_BAY_SOURCES - 1);
+            }
+            port.send_control(&mixer::set_patch_bay(group, pair, source))?;
+            // The unit does not acknowledge writes, so verify by reading the
+            // block back. This is best effort: report what the unit reports.
+            match read_mixer_block(&mut port) {
+                Ok(block) => match patch_bay_source(&block, group, pair) {
+                    Some(read) if read == source => println!(
+                        "routed group {group}, pair {pair} to source {source} (confirmed by read-back)"
+                    ),
+                    Some(read) => println!(
+                        "wrote source {source}, but the unit reads back {read}; the write did \
+                         not take effect"
+                    ),
+                    None => println!("wrote source {source}, but no patch bay byte came back"),
+                },
+                Err(e) => println!("wrote source {source}, but the read-back failed: {e:#}"),
+            }
+        }
+    }
     Ok(())
 }
 

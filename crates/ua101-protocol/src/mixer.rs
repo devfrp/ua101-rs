@@ -245,6 +245,9 @@ mod block {
     pub const PAN: [Option<usize>; 3] = [None, Some(0x24), Some(0x4c)];
     /// VOLUME, 6 nibbles per channel.
     pub const VOLUME: [usize; 3] = [0x74, 0x80, 0xbc];
+    /// Hardware patch bay, mirroring the sub-command 20 values (`00 02 a b`):
+    /// 3 groups of 5 output pairs, starting at `0x07`.
+    pub const PATCH_BAY: usize = 0x07;
 }
 
 fn get_bit(b: &[u8], base: usize, i: usize) -> bool {
@@ -296,10 +299,34 @@ pub fn set_bus_parameter(n: u8, value: u8) -> Message {
     sysex::dt1([0x00, n + 2, 0x00, 0x00], &[value])
 }
 
+/// Hardware patch bay: 3 groups of 5 output pairs each, `0`–`2` groups and
+/// `0`–`4` pairs. Source codes run `0`–`11`. See `docs/protocol.md` for the
+/// code tables.
+pub const PATCH_BAY_GROUPS: usize = 3;
+/// Output pairs routed per group: OUTPUT 1-2 … 9-10.
+pub const PATCH_BAY_PAIRS: usize = 5;
+/// Source codes offered per group (`0`–`11`); see `docs/protocol.md`.
+pub const PATCH_BAY_SOURCES: usize = 12;
+
+/// Source code the hardware patch bay stores for output pair `pair` (0–4)
+/// of group `group` (0–2), from a block read from the unit. The unit keeps
+/// the sub-command 20 values (`00 02 group pair`) at block bytes `07`–`15`
+/// (**read back from a unit**). Returns `None` when the block is too small
+/// or the coordinates are out of range.
+pub fn patch_bay_source(block: &[u8], group: u8, pair: u8) -> Option<u8> {
+    if group >= PATCH_BAY_GROUPS as u8 || pair >= PATCH_BAY_PAIRS as u8 {
+        return None;
+    }
+    let offset = block::PATCH_BAY + PATCH_BAY_PAIRS * group as usize + pair as usize;
+    block.get(offset).copied()
+}
+
 /// Hardware patch bay (driver sub-command 20, address `00 02 group pair`,
 /// mirrored at block bytes `07`–`15`): source code for output pair `pair`
-/// (0–4) of `group` (0–2). Inferred from the Windows control panel and not
-/// yet sent to a unit; see `docs/protocol.md` for the code tables.
+/// (0–4) of `group` (0–2). The write path is confirmed on hardware
+/// (**observed, device**: the `ua101 patch-bay` CLI writes it and reads the
+/// value back from the unit); what the codes mean is still inferred from the
+/// Windows control panel. See `docs/protocol.md` for the code tables.
 pub fn set_patch_bay(group: u8, pair: u8, source: u8) -> Message {
     sysex::dt1([0x00, 0x02, group, pair], &[source])
 }
@@ -496,5 +523,25 @@ mod tests {
         assert_eq!(fp.clock, Some(9));
         assert_eq!(fp.clock_label(), "DIGITAL");
         assert!(!fp.apply([0, 4, 0, 3], &[1]));
+    }
+
+    #[test]
+    fn patch_bay_layout_matches_fixture() {
+        // Block bytes `07`–`15` as read back from a real unit.
+        let hex = include_str!("../tests/data/mixer_block.txt");
+        let b: std::vec::Vec<u8> = hex
+            .split_whitespace()
+            .map(|x| u8::from_str_radix(x, 16).unwrap())
+            .collect();
+        assert_eq!(patch_bay_source(&b, 0, 0), Some(0x02));
+        assert_eq!(patch_bay_source(&b, 0, 4), Some(0x06));
+        assert_eq!(patch_bay_source(&b, 1, 0), Some(0x07));
+        assert_eq!(patch_bay_source(&b, 1, 3), Some(0x0a));
+        assert_eq!(patch_bay_source(&b, 1, 4), Some(0x01));
+        assert_eq!(patch_bay_source(&b, 2, 0), Some(0x00));
+        assert_eq!(patch_bay_source(&b, 2, 4), Some(0x00));
+        // Out of range: no byte, no panic.
+        assert_eq!(patch_bay_source(&b, 3, 0), None);
+        assert_eq!(patch_bay_source(&b, 0, 5), None);
     }
 }

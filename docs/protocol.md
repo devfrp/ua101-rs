@@ -247,10 +247,18 @@ table at `0x140092670` (12 entries per group):
 | 1 | `1 7 8 9 10 11 2 3 4 5 6` | `07 08 09 0a 01` |
 | 2 | `0 1 7 8 9 10 11 2 3 4 5 6` | `00 00 00 00 00` |
 
-`ua101d` does not write these values yet. Its patch bay is software only:
-the USB engine copies captured channels into playback channels (see
+The `ua101d` daemon does not write these values. Its patch bay is software
+only: the USB engine copies captured channels into playback channels (see
 `Patchbay` in `crates/ua101-usb/src/stream/mod.rs`). This is a design
-choice, not something the unit does.
+choice, not something the unit does. The `ua101 patch-bay` CLI writes the
+unit's own patch bay instead: `set group pair source` sends the sub-command
+20 DT1 on the control cable (`00 02 group pair` + source) and verifies the
+write by reading the block back over the RQ1 path. The unit does not
+acknowledge writes, so the CLI reports what the unit actually reads back
+instead of claiming success. The write path and the byte layout are
+confirmed on hardware (observed, device): writing source 1 to group 2
+pair 0 was accepted and read back at that position, and restoring
+source 0 worked too. What the codes *mean* is still inferred; see below.
 
 Working hypothesis for the codes: `0` none, `1` monitor mix, `2`–`6` WAVE
 OUT pairs 1-2 … 9-10, `7`–`11` INPUT pairs 1-2 … 9-10 (Hard Thru). Group
@@ -327,9 +335,11 @@ device directly; the others manage driver-side buffers and state.
       Windows 10 driver's encoding stalls; see above) and whether
       monitoring has a level or pan component (the 28-byte IOCTL buffer
       holds more than the word that is sent).
-- [ ] Find out how the control panel's patch bay and "Load/Store Memory of
-      Device" reach the unit (no vendor request other than `0x02` was found
-      in the kernel driver; SysEx over the MIDI port is a candidate).
+- [ ] Find out how the control panel's "Load/Store Memory of Device" reaches
+      the unit (no vendor request other than `0x02` was found in the kernel
+      driver; SysEx over the MIDI port is a candidate). The patch bay half
+      of this question is answered: sub-command 20 DT1 on the control
+      cable, read and write confirmed on hardware (see above).
 - [ ] Capture descriptors at the 48, 88.2 and 96 kHz switch positions and
       in "advanced"/"2ch" modes (`Use2ch`, `AsioSmaller` registry values).
 - [ ] Check the playback/capture start order and warm-up the device needs.
