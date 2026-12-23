@@ -122,6 +122,50 @@ struct Mixer {
     links: [Vec<bool>; 3],
 }
 
+/// Source codes the hardware patch bay offers per group, exactly as the
+/// Windows control panel offers them (`docs/protocol.md`). The tables have
+/// 11, 11 and 12 entries; group 0 and 1 do not offer source 0.
+const HW_CHOICES: [&[u8]; mixer::PATCH_BAY_GROUPS] = [
+    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    &[1, 7, 8, 9, 10, 11, 2, 3, 4, 5, 6],
+    &[0, 1, 7, 8, 9, 10, 11, 2, 3, 4, 5, 6],
+];
+
+/// Label of a patch bay source code (inferred from the Windows control
+/// panel; see `docs/protocol.md`).
+fn source_label(code: u8) -> &'static str {
+    match code {
+        0 => "None",
+        1 => "Monitor Mix",
+        2..=6 => match code - 2 {
+            0 => "WAVE OUT 1-2",
+            1 => "WAVE OUT 3-4",
+            2 => "WAVE OUT 5-6",
+            3 => "WAVE OUT 7-8",
+            _ => "WAVE OUT 9-10",
+        },
+        7..=11 => match code - 7 {
+            0 => "INPUT 1-2",
+            1 => "INPUT 3-4",
+            2 => "INPUT 5-6",
+            3 => "INPUT 7-8",
+            _ => "INPUT 9-10",
+        },
+        _ => "?",
+    }
+}
+
+/// Label of a patch bay output pair (0–4 = OUTPUT 1-2 … 9-10).
+fn pair_label(pair: u8) -> &'static str {
+    match pair {
+        0 => "OUTPUT 1-2",
+        1 => "OUTPUT 3-4",
+        2 => "OUTPUT 5-6",
+        3 => "OUTPUT 7-8",
+        _ => "OUTPUT 9-10",
+    }
+}
+
 impl Mixer {
     fn new() -> Self {
         // Same starting point as the daemon.
@@ -169,6 +213,15 @@ struct Panel {
     front: FrontPanel,
     mixer: Mixer,
     patchbay: patchbay::PatchbayUi,
+    /// The unit's hardware patch bay sources, `[group][pair]`, from the last
+    /// mixer block read from the unit; `None` until the first block reply.
+    hw_block: Option<[[u8; mixer::PATCH_BAY_PAIRS]; mixer::PATCH_BAY_GROUPS]>,
+    /// Source chosen in each group's dropdown, for the group's selected pair.
+    hw_pick: [u8; mixer::PATCH_BAY_GROUPS],
+    /// The patch bay cell the user selected: `(group, pair)`.
+    hw_sel: Option<(u8, u8)>,
+    /// A patch bay write awaiting read-back verification: `(group, pair, source)`.
+    hw_verify: Option<(u8, u8, u8)>,
     dialogs: Dialogs,
     always_on_top: bool,
     status: String,
@@ -203,6 +256,10 @@ impl Panel {
             front: FrontPanel::default(),
             mixer: Mixer::new(),
             patchbay: patchbay::PatchbayUi::new(Bus::Output.channels() as usize),
+            hw_block: None,
+            hw_pick: [HW_CHOICES[0][0], HW_CHOICES[1][0], HW_CHOICES[2][0]],
+            hw_sel: None,
+            hw_verify: None,
             dialogs: Dialogs::default(),
             always_on_top: false,
             status: String::new(),
@@ -282,11 +339,22 @@ impl Panel {
         match dev.open_midi() {
             Ok(port) => {
                 self.link = Some(ControlLink::start(port, self.ctx.clone()));
+                // The unit does not push its mixer state, so read the whole
+                // block once: the strips and the hardware patch bay mirror
+                // what the unit actually holds.
+                self.request_block();
                 self.status =
                     "Connected. Move a switch on the unit to refresh the device panel.".into();
             }
             Err(e) => self.status = format!("Cannot open the control port: {e} ({DRIVER_HINT})"),
         }
+    }
+
+    /// Asks the unit for the complete mixer block. The unit answers with one
+    /// DT1 of at least [`mixer::BLOCK_SIZE`] bytes at [`mixer::BLOCK_ADDRESS`];
+    /// `apply_state` mirrors it into the strips and the hardware patch bay.
+    fn request_block(&mut self) {
+        self.send(sysex::rq1(mixer::BLOCK_ADDRESS, mixer::BLOCK_SIZE as u32));
     }
 
     fn disconnect(&mut self) {
@@ -304,6 +372,15 @@ impl Panel {
                 self.log
                     .push_back(format!("TX {} = {}", hex(&dt.address), hex(dt.data)));
                 if !d.write(dt.address, dt.data) {
+                    self.status = "Lost the connection to ua101d".into();
+                    self.daemon = None;
+                }
+            } else if let Some((addr, size)) = rq1_parts(msg.as_bytes()) {
+                // Reads go over the socket's line protocol; the answer comes
+                // back as a `dt1` line and lands in `apply_state`.
+                self.log
+                    .push_back(format!("TX rq1 {} {}", hex(&addr), size));
+                if !d.command(&format!("rq1 {} {}", hex(&addr), size)) {
                     self.status = "Lost the connection to ua101d".into();
                     self.daemon = None;
                 }
@@ -352,6 +429,38 @@ impl Panel {
                     for (p, l) in self.mixer.links[i].iter_mut().enumerate() {
                         *l = m.links[i][p];
                     }
+                }
+            }
+            // Mirror the hardware patch bay itself: the cells only change
+            // when the unit reports a new value, never optimistically.
+            if d.len() >= mixer::BLOCK_SIZE {
+                let mut block = [[0u8; mixer::PATCH_BAY_PAIRS]; mixer::PATCH_BAY_GROUPS];
+                for g in 0..mixer::PATCH_BAY_GROUPS as u8 {
+                    for p in 0..mixer::PATCH_BAY_PAIRS as u8 {
+                        block[g as usize][p as usize] =
+                            mixer::patch_bay_source(d, g, p).unwrap_or(0);
+                    }
+                }
+                self.hw_block = Some(block);
+                // A pending write is verified against this read-back. The
+                // unit does not acknowledge writes, so report what the unit
+                // reads back instead of claiming success.
+                if let Some((g, p, want)) = self.hw_verify.take() {
+                    self.status = match mixer::patch_bay_source(d, g, p) {
+                        Some(read) if read == want => format!(
+                            "Patch bay group {g}, pair {p}: source {read} ({}): confirmed by read-back",
+                            source_label(read)
+                        ),
+                        Some(read) => format!(
+                            "Patch bay group {g}, pair {p}: wrote source {want} ({}), but the unit reads back {read} ({}); the write did not take effect",
+                            source_label(want),
+                            source_label(read)
+                        ),
+                        None => format!(
+                            "Patch bay group {g}, pair {p}: wrote source {want} ({}), but no patch bay byte came back",
+                            source_label(want)
+                        ),
+                    };
                 }
             }
             return;
@@ -569,6 +678,102 @@ impl Panel {
                 };
                 let available = self.using_daemon() && self.daemon_connected;
                 patch_changes = self.patchbay.show(ui, inputs, &self.levels_in, available);
+
+                // The unit's own hardware patch bay. Writes go out as a DT1
+                // but the unit does not acknowledge them, so the panel reads
+                // the block back and reports what the unit actually holds.
+                // Source names are inferred from the Windows control panel;
+                // see docs/protocol.md for the evidence levels.
+                ui.separator();
+                ui.heading("Hardware patch bay");
+                ui.label(
+                    RichText::new(
+                        "The unit's own routing: one source per output pair. \
+                         The unit does not acknowledge writes, so the panel \
+                         reads the block back and reports the result. Source \
+                         names are inferred from the control panel.",
+                    )
+                    .color(theme::TEXT_DIM),
+                );
+
+                let (group, pair) = self.hw_sel.unwrap_or((0, 0));
+                let choices = HW_CHOICES[group as usize];
+                let picked = self.hw_pick[group as usize];
+
+                egui::Grid::new("hw_patch_bay")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 6.0))
+                    .show(ui, |ui| {
+                        egui::ComboBox::from_label("Group")
+                            .selected_text(format!("Group {group}"))
+                            .show_ui(ui, |ui| {
+                                for g in 0..mixer::PATCH_BAY_GROUPS as u8 {
+                                    let selected = ui.selectable_value(
+                                        &mut self.hw_sel,
+                                        Some((g, pair)),
+                                        format!("Group {g}"),
+                                    );
+                                    if selected.clicked() {
+                                        self.hw_pick[g as usize] = HW_CHOICES[g as usize][0];
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        egui::ComboBox::from_label("Pair")
+                            .selected_text(pair_label(pair))
+                            .show_ui(ui, |ui| {
+                                for p in 0..mixer::PATCH_BAY_PAIRS as u8 {
+                                    ui.selectable_value(
+                                        &mut self.hw_sel,
+                                        Some((group, p)),
+                                        pair_label(p),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Source");
+                        egui::ComboBox::from_id_salt("hw_source")
+                            .selected_text(source_label(picked))
+                            .show_ui(ui, |ui| {
+                                for &code in choices {
+                                    let selected = ui.selectable_value(
+                                        &mut self.hw_pick[group as usize],
+                                        code,
+                                        source_label(code),
+                                    );
+                                    let _ = selected;
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                match self.hw_block {
+                    Some(b) => {
+                        let current = b[group as usize][pair as usize];
+                        ui.label(format!(
+                            "Unit now reads: source {current} ({})",
+                            source_label(current)
+                        ));
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(
+                                "No block read yet: connect the unit to see its current sources.",
+                            )
+                            .color(theme::TEXT_DIM),
+                        );
+                    }
+                }
+
+                if ui.button("Write source").clicked() {
+                    sends.push(mixer::set_patch_bay(group, pair, picked));
+                    sends.push(sysex::rq1(mixer::BLOCK_ADDRESS, mixer::BLOCK_SIZE as u32));
+                    self.hw_verify = Some((group, pair, picked));
+                    self.status =
+                        "Writing the patch bay source; reading the block back to verify".into();
+                }
             });
         for c in patch_changes {
             self.patch_command(c);
@@ -727,6 +932,32 @@ fn parse_hex(s: &str) -> Option<Vec<u8>> {
                 .filter(|v| *v < 0x80)
         })
         .collect()
+}
+
+/// Splits an RQ1 read request into its address and size: the frame is the
+/// usual Roland layout, with the four address bytes at `[6..10]` and the
+/// size stored as four 7-bit bytes, most significant first (the inverse of
+/// [`sysex::encode_7bit_u32`]). The panel only builds RQ1s itself, so this
+/// does not re-verify the checksum.
+#[cfg(unix)]
+fn rq1_parts(msg: &[u8]) -> Option<([u8; 4], u32)> {
+    if msg.len() != 16
+        || msg[0] != 0xf0
+        || msg[1] != sysex::ROLAND_ID
+        || msg[2] != sysex::DEVICE_ID
+        || msg[3] != sysex::MODEL_ID[0]
+        || msg[4] != sysex::MODEL_ID[1]
+        || msg[5] != sysex::CMD_RQ1
+        || msg[15] != 0xf7
+    {
+        return None;
+    }
+    let addr = [msg[6], msg[7], msg[8], msg[9]];
+    let size = ((msg[10] as u32) << 21)
+        | ((msg[11] as u32) << 14)
+        | ((msg[12] as u32) << 7)
+        | msg[13] as u32;
+    Some((addr, size))
 }
 
 impl eframe::App for Panel {

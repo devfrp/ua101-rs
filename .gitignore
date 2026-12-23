@@ -16,6 +16,7 @@
 # Local assistant notes, not part of the project
 /CLAUDE.md
 /AGENTS.md
+/agent.md
 
 # Design tooling output
 .hallmark/
