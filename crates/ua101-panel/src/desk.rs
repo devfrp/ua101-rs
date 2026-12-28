@@ -681,20 +681,34 @@ impl Panel {
 
                 let ftop = top + FADER_TOP;
                 let level = match bus {
-                    Bus::Input if daemon_meters => Some(self.levels_in.get(ch).copied()),
-                    Bus::Output if daemon_meters => Some(self.levels_out.get(ch).copied()),
-                    Bus::Input => self.meters.as_ref().map(|m| Some(m.level(ch))),
-                    // Capture channels 11-12 carry the monitor mix (MAIN).
-                    Bus::MonitorOut if daemon_meters => {
-                        Some(self.levels_in.get(MAIN_CAPTURE + ch).copied())
+                    Bus::Input if daemon_meters => {
+                        Some(self.levels_in.get(ch).copied().unwrap_or(0.0))
                     }
-                    Bus::MonitorOut => self
-                        .meters
+                    Bus::Output if daemon_meters => {
+                        Some(self.levels_out.get(ch).copied().unwrap_or(0.0))
+                    }
+                    // Capture channels 11-12 carry the monitor mix (MAIN).
+                    Bus::MonitorOut if daemon_meters => Some(
+                        self.levels_in
+                            .get(MAIN_CAPTURE + ch)
+                            .copied()
+                            .unwrap_or(0.0),
+                    ),
+                    // Without the daemon the panel runs the stream itself:
+                    // the test tone meters captures and outputs, the SIGNAL
+                    // meters meter captures only.
+                    Bus::Input => self
+                        .tone
                         .as_ref()
-                        .map(|m| Some(m.level(MAIN_CAPTURE + ch))),
-                    Bus::Output => None,
-                }
-                .map(|l| l.unwrap_or(0.0));
+                        .map(|t| t.input_level(ch))
+                        .or_else(|| self.meters.as_ref().map(|m| m.level(ch))),
+                    Bus::MonitorOut => self
+                        .tone
+                        .as_ref()
+                        .map(|t| t.input_level(MAIN_CAPTURE + ch))
+                        .or_else(|| self.meters.as_ref().map(|m| m.level(MAIN_CAPTURE + ch))),
+                    Bus::Output => self.tone.as_ref().map(|t| t.output_level(ch)),
+                };
                 ladder(ui, g, cx - 17.0, ftop, level, &mut self.holds[global + ch]);
                 let mut db = st.volume_db;
                 fader(ui, g, cx - 2.0, ftop, id.with("fader"), accent, &mut db).on_hover_text(
@@ -1007,7 +1021,7 @@ impl Panel {
         };
         if ui
             .add_enabled(
-                cfg!(target_os = "linux") && self.device.is_some(),
+                cfg!(any(target_os = "linux", windows)) && self.device.is_some(),
                 egui::Button::new(meters_label),
             )
             .clicked()

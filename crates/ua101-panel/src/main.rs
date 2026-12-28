@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{self, RichText};
@@ -191,6 +191,19 @@ impl Mixer {
 struct Tone {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<String>,
+    /// Capture and playback peak levels, updated by the tone thread.
+    inputs: meters::Levels,
+    outputs: meters::Levels,
+}
+
+impl Tone {
+    fn input_level(&self, channel: usize) -> f32 {
+        meters::read(&self.inputs, channel)
+    }
+
+    fn output_level(&self, channel: usize) -> f32 {
+        meters::read(&self.outputs, channel)
+    }
 }
 
 #[derive(Default)]
@@ -578,6 +591,10 @@ impl Panel {
             }
             return;
         }
+        if self.tone.is_some() {
+            self.status = "Stop the test tone before starting the SIGNAL meters.".into();
+            return;
+        }
         let Some(dev) = self.device.clone() else {
             return;
         };
@@ -605,31 +622,83 @@ impl Panel {
         let stop = Arc::new(AtomicBool::new(false));
         let (flag, freq, output) = (stop.clone(), self.tone_freq, self.tone_output);
         let amp = 10f64.powf(self.tone_db / 20.0).min(1.0) * S24_MAX as f64;
+        let play_channels = stream.playback_format().channels as usize;
+        let cap_channels = stream.capture_format().channels as usize;
+        let inputs = meters::new_levels(cap_channels);
+        let outputs = meters::new_levels(play_channels);
+        let (in_lv, out_lv) = (inputs.clone(), outputs.clone());
+        let ctx = self.ctx.clone();
         let thread = thread::spawn(move || {
             let channels = stream.playback_format().channels as usize;
             let rate = stream.sample_rate() as f64;
             let mut n = 0u64;
+            let mut in_peaks = vec![0f32; cap_channels];
+            let mut out_peaks = vec![0f32; play_channels];
+            let mut last_levels = Instant::now();
             while !flag.load(Ordering::Relaxed) && stream.is_running() {
+                // Drain the capture ring so it never overruns and meter the
+                // inputs (including the monitor mix on channels 11-12).
+                {
+                    let rx = stream.capture();
+                    let captured = rx.slots() / cap_channels * cap_channels;
+                    if captured > 0
+                        && let Ok(chunk) = rx.read_chunk(captured)
+                    {
+                        let (a, b) = chunk.as_slices();
+                        for (i, &s) in a.iter().chain(b).enumerate() {
+                            let v = s.unsigned_abs() as f32 / 8_388_608.0;
+                            let c = i % cap_channels;
+                            if v > in_peaks[c] {
+                                in_peaks[c] = v;
+                            }
+                        }
+                        chunk.commit_all();
+                    }
+                }
                 let tx = stream.playback();
                 let frames = tx.slots() / channels;
                 if frames == 0 {
                     thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-                for _ in 0..frames {
-                    let s = (amp * (std::f64::consts::TAU * freq * n as f64 / rate).sin()) as i32;
-                    for c in 0..channels {
-                        let _ = tx.push(if output == 0 || output == c + 1 { s } else { 0 });
+                } else {
+                    for _ in 0..frames {
+                        let s =
+                            (amp * (std::f64::consts::TAU * freq * n as f64 / rate).sin()) as i32;
+                        let v = s.unsigned_abs() as f32 / 8_388_608.0;
+                        for (c, peak) in out_peaks.iter_mut().enumerate() {
+                            let on = output == 0 || output == c + 1;
+                            let _ = tx.push(if on { s } else { 0 });
+                            if on && v > *peak {
+                                *peak = v;
+                            }
+                        }
+                        n += 1;
                     }
-                    n += 1;
+                }
+                if last_levels.elapsed() >= Duration::from_millis(30) {
+                    meters::publish(&in_lv, &mut in_peaks);
+                    meters::publish(&out_lv, &mut out_peaks);
+                    ctx.request_repaint();
+                    last_levels = Instant::now();
                 }
             }
+            in_peaks.fill(0.0);
+            out_peaks.fill(0.0);
+            meters::publish(&in_lv, &mut in_peaks);
+            meters::publish(&out_lv, &mut out_peaks);
             match stream.stop() {
-                Ok(st) => format!("Tone stopped ({} frames)", st.playback_frames),
+                Ok(st) => format!(
+                    "Tone stopped: {} frames played, {} underrun frames, {} packet errors",
+                    st.playback_frames, st.playback_underruns, st.packet_errors
+                ),
                 Err(e) => format!("Audio stopped: {e}"),
             }
         });
-        self.tone = Some(Tone { stop, thread });
+        self.tone = Some(Tone {
+            stop,
+            thread,
+            inputs,
+            outputs,
+        });
     }
 
     fn stop_tone(&mut self) {
