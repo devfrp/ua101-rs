@@ -22,7 +22,7 @@ Website: <https://devfrp.github.io/ua101-rs/> (source in `site/`).
 | System audio device (`ua101d` driver daemon) | ✅ PipeWire/ALSA, 10 out / 12 in | 🚧 | 🚧 |
 | Mixer / device panel (Roland SysEx)           | ✅ (addresses partly inferred) | ✅ | ✅ |
 | Level meters (inputs, outputs, MONITOR OUT)   | ✅ (`ua101d`) | 🚧 | ✅ (panel) |
-| Real-time audio threads (RealtimeKit)         | ✅ | – | – |
+| Real-time audio threads (RealtimeKit / MMCSS) | ✅ | – | ✅ (Pro Audio) |
 | Patch bay with virtual cables (`ua101d`)      | 🧪 | 🚧 | 🚧 |
 
 ✅ implemented · 🧪 implemented, not yet verified on hardware · 🚧 to do. On Linux, playback and 12-channel recording

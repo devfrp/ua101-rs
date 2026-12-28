@@ -27,7 +27,11 @@ use ua101_protocol::{
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::Threading::{GetCurrentThreadId, WaitForMultipleObjects},
+    System::Threading::{
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentThread,
+        GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        WaitForMultipleObjects,
+    },
 };
 
 use super::{Counters, PATCHBAY_OUTPUTS, Patchbay, StreamConfig};
@@ -60,6 +64,17 @@ struct Slot {
     transfer: Box<Transfer>,
     kind: Kind,
     in_flight: bool,
+}
+
+/// Registers the calling thread in MMCSS's "Pro Audio" class. Returns the
+/// MMCSS handle when it succeeds, `None` to fall back to a plain thread
+/// priority.
+fn enter_pro_audio() -> Option<HANDLE> {
+    let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut task_index = 0u32;
+    // SAFETY: `name` is NUL-terminated and `task_index` is a valid pointer.
+    let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut task_index) };
+    (!handle.is_null()).then_some(handle)
 }
 
 pub(crate) struct Engine {
@@ -205,11 +220,24 @@ impl Engine {
         self.counters
             .engine_tid
             .store(tid, std::sync::atomic::Ordering::Release);
+        // USB isochronous URBs must be resubmitted within the 8 ms queue;
+        // ask MMCSS for the "Pro Audio" class (like RealtimeKit on Linux).
+        let mmcss = enter_pro_audio();
+        if mmcss.is_none() {
+            // SAFETY: the pseudo-handle refers to the calling thread.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
+        }
         let result = self.stream_loop();
         if let Err(e) = &result {
             warn!("stream stopped: {e}");
         }
         self.cancel_all();
+        if let Some(handle) = mmcss {
+            // SAFETY: `handle` came from AvSetMmThreadCharacteristicsW.
+            unsafe { AvRevertMmThreadCharacteristics(handle) };
+        }
         result
     }
 
