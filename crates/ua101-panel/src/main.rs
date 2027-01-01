@@ -4,7 +4,6 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(unix)]
 mod daemon;
 mod desk;
 mod link;
@@ -247,7 +246,6 @@ struct Panel {
     tone_output: usize,
     /// Connection to `ua101d`, when it runs. The panel then never takes
     /// the device itself.
-    #[cfg(unix)]
     daemon: Option<daemon::DaemonLink>,
     daemon_connected: bool,
     daemon_rate: Option<u32>,
@@ -283,7 +281,6 @@ impl Panel {
             tone_freq: 440.0,
             tone_db: -24.0,
             tone_output: 0,
-            #[cfg(unix)]
             daemon: None,
             daemon_connected: false,
             daemon_rate: None,
@@ -303,28 +300,18 @@ impl Panel {
     }
 
     fn using_daemon(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.daemon.is_some()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        self.daemon.is_some()
     }
 
     fn detect(&mut self) {
         self.disconnect();
         self.device = None;
-        #[cfg(unix)]
-        {
-            if self.daemon.is_none() {
-                self.daemon = daemon::DaemonLink::connect(self.ctx.clone());
-            }
-            if self.daemon.is_some() {
-                self.status = "Connected to ua101d: the card stays available to the system.".into();
-                return;
-            }
+        if self.daemon.is_none() {
+            self.daemon = daemon::DaemonLink::connect(self.ctx.clone());
+        }
+        if self.daemon.is_some() {
+            self.status = "Connected to ua101d: the card stays available to the system.".into();
+            return;
         }
         match list_devices() {
             Ok(d) => self.devices = d,
@@ -379,7 +366,6 @@ impl Panel {
     }
 
     fn send(&mut self, msg: sysex::Message) {
-        #[cfg(unix)]
         if let Some(d) = &mut self.daemon {
             if let Ok(dt) = sysex::parse_dt1(msg.as_bytes()) {
                 self.log
@@ -407,7 +393,6 @@ impl Panel {
     }
 
     /// Sends a patch bay change to `ua101d`, which routes the audio.
-    #[cfg_attr(not(unix), allow(unused_variables))]
     fn patch_command(&mut self, c: patchbay::PatchChange) {
         use patchbay::PatchChange;
         let line = match c {
@@ -417,7 +402,6 @@ impl Panel {
             PatchChange::Route(o, i) => format!("route {} {}", o + 1, i.map_or(0, |i| i + 1)),
         };
         self.log(format!("TX {line}"));
-        #[cfg(unix)]
         if let Some(d) = &mut self.daemon
             && !d.command(&line)
         {
@@ -508,7 +492,6 @@ impl Panel {
         }
     }
 
-    #[cfg(unix)]
     fn poll_daemon(&mut self) {
         let mut events = Vec::new();
         if let Some(d) = &self.daemon {
@@ -556,7 +539,6 @@ impl Panel {
     }
 
     fn poll_link(&mut self) {
-        #[cfg(unix)]
         self.poll_daemon();
         let mut events = Vec::new();
         if let Some(l) = &self.link {
@@ -1008,7 +990,6 @@ fn parse_hex(s: &str) -> Option<Vec<u8>> {
 /// size stored as four 7-bit bytes, most significant first (the inverse of
 /// [`sysex::encode_7bit_u32`]). The panel only builds RQ1s itself, so this
 /// does not re-verify the checksum.
-#[cfg(unix)]
 fn rq1_parts(msg: &[u8]) -> Option<([u8; 4], u32)> {
     if msg.len() != 16
         || msg[0] != 0xf0

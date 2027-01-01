@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::alsa::Pcm;
+use crate::pcm::PcmIo;
 
 /// Per-channel peak levels (linear, 0.0–1.0) since the last read.
 #[derive(Default)]
@@ -152,8 +152,9 @@ pub struct PumpConfig {
 }
 
 /// Applications → loopback → UA-101 outputs.
-pub fn to_device(
-    pcm: Pcm,
+#[cfg(target_os = "linux")]
+pub fn to_device<P: PcmIo>(
+    pcm: P,
     mut tx: rtrb::Producer<i32>,
     stop: Arc<AtomicBool>,
     levels: SharedLevels,
@@ -220,9 +221,200 @@ pub fn to_device(
     Ok(())
 }
 
+/// Raises the process timer resolution to 1 ms while the polled pump runs.
+#[cfg(target_os = "windows")]
+struct HighResTimer;
+
+#[cfg(target_os = "windows")]
+impl HighResTimer {
+    fn new() -> Self {
+        // SAFETY: plain winmm call with the documented minimum period.
+        let _ = unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: balances timeBeginPeriod(1) taken in new().
+        let _ = unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
+/// Non-blocking audio source used by the Windows bridge pump.
+#[cfg(any(target_os = "windows", test))]
+pub trait Source {
+    /// Output channels the source delivers (interleaved S32_LE, full scale).
+    fn channels(&self) -> usize;
+
+    /// Appends the frames that have already arrived to `out` (sized
+    /// `max_frames * channels`) and returns how many frames were written.
+    /// Never blocks; `0` means nothing is ready yet.
+    fn poll(&mut self, out: &mut [i32]) -> std::io::Result<usize>;
+}
+
+/// Applications → UA-101 outputs for a source that is polled rather than
+/// blocking (Windows WASAPI loopback).
+///
+/// Real audio is paced by the source: WASAPI loopback only delivers packets
+/// while an application renders to the endpoint. When no audio arrives, the
+/// USB ring fill is the clock and silence is pushed to hold the target fill.
+/// Polling the ring fill in short intervals keeps Windows' timer resolution
+/// out of the loop, so it can neither starve the device nor build a backlog.
+#[cfg(any(target_os = "windows", test))]
+pub fn to_device_polled<S: Source>(
+    mut src: S,
+    mut tx: rtrb::Producer<i32>,
+    stop: Arc<AtomicBool>,
+    levels: SharedLevels,
+    cfg: PumpConfig,
+) -> std::io::Result<()> {
+    // Sleep(1 ms) is really ~15.6 ms unless the timer resolution is raised,
+    // and a 15.6 ms gap would drain the 23 ms ring under active audio.
+    #[cfg(target_os = "windows")]
+    let _timer = HighResTimer::new();
+    let channels = src.channels();
+    if channels == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "audio source has no channels",
+        ));
+    }
+    let capacity = tx.buffer().capacity();
+    let target = cfg.target_periods * cfg.period;
+    let band = 2 * cfg.period;
+    let mut drift = DriftControl::new(target, band, 1000.0);
+    let mut buf = vec![0i32; cfg.period * channels];
+    let mut stretched = Vec::with_capacity((cfg.period + 1) * channels);
+
+    // Prime the device side with silence so it starts at the target fill.
+    for _ in 0..target * channels {
+        let _ = tx.push(0);
+    }
+    let mut last_audio: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        // 1. Push the audio the source has ready, in chunks of up to one period.
+        loop {
+            let frames = src.poll(&mut buf)?;
+            if frames == 0 {
+                break;
+            }
+            last_audio = Some(Instant::now());
+            let n = frames * channels;
+            for s in &mut buf[..n] {
+                *s >>= 8; // S32_LE from applications → 24-bit
+            }
+            let fill = (capacity - tx.slots()) / channels;
+            let samples: &[i32] = match drift.update(fill) {
+                Correction::Drop if frames > 1 => {
+                    PumpStats::bump(&cfg.stats.drops);
+                    stretch(&buf[..n], channels, frames - 1, &mut stretched);
+                    &stretched[..(frames - 1) * channels]
+                }
+                Correction::Repeat => {
+                    PumpStats::bump(&cfg.stats.repeats);
+                    stretch(&buf[..n], channels, frames + 1, &mut stretched);
+                    &stretched[..(frames + 1) * channels]
+                }
+                _ => &buf[..n],
+            };
+            if let Ok(mut l) = levels.lock() {
+                accumulate_peaks(&mut l.outputs, samples, channels);
+            }
+            for &s in samples {
+                if tx.push(s).is_err() {
+                    PumpStats::bump(&cfg.stats.drops);
+                    break;
+                }
+            }
+            if frames < cfg.period {
+                break; // source drained for now
+            }
+        }
+
+        // 2. With no application rendering, hold the USB ring at its target
+        // fill with silence. A short grace period lets WASAPI packets arrive
+        // without inserting silence into an active stream.
+        let active = last_audio.is_some_and(|t| t.elapsed() < Duration::from_millis(30));
+        if !active {
+            let fill = (capacity - tx.slots()) / channels;
+            if fill < target {
+                let want = (target - fill).min(cfg.period);
+                for _ in 0..want * channels {
+                    if tx.push(0).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        // 3. The USB engine consumes ~44 frames per millisecond: poll again soon.
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// UA-101 inputs → non-blocking sink, metering the captured frames.
+///
+/// The Linux pump relies on the ALSA write to pace it. With a sink that
+/// returns at once (Windows [`Discard`], or a future WASAPI render client fed
+/// from a timer), draining the ring greedily would empty it and leave no
+/// cushion for USB capture jitter, so this pump keeps the ring drained in
+/// short chunks and only meters what the unit delivers.
+#[cfg(any(target_os = "windows", test))]
+pub fn from_device_discard<P: PcmIo>(
+    pcm: P,
+    mut rx: rtrb::Consumer<i32>,
+    stop: Arc<AtomicBool>,
+    levels: SharedLevels,
+    cfg: PumpConfig,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let _timer = HighResTimer::new();
+    let channels = pcm.config().channels as usize;
+    if channels == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "endpoint has no channels",
+        ));
+    }
+    let chunk = cfg.period.max(1);
+    let mut buf = vec![0i32; chunk * channels];
+    while !stop.load(Ordering::Relaxed) {
+        let available = rx.slots() / channels;
+        if available == 0 {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let frames = available.min(chunk);
+        let n = frames * channels;
+        match rx.read_chunk(n) {
+            Ok(data) => {
+                let (a, b) = data.as_slices();
+                buf[..a.len()].copy_from_slice(a);
+                buf[a.len()..a.len() + b.len()].copy_from_slice(b);
+                data.commit_all();
+            }
+            Err(_) => continue,
+        }
+        if let Ok(mut l) = levels.lock() {
+            accumulate_peaks(&mut l.inputs, &buf[..n], channels);
+        }
+        let written = pcm.write(&buf[..n]);
+        cfg.stats.xruns.store(pcm.xruns(), Ordering::Relaxed);
+        if let Err(e) = written {
+            if !is_peer_mismatch(&e) {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// UA-101 inputs → loopback → applications.
-pub fn from_device(
-    pcm: Pcm,
+#[cfg(target_os = "linux")]
+pub fn from_device<P: PcmIo>(
+    pcm: P,
     mut rx: rtrb::Consumer<i32>,
     stop: Arc<AtomicBool>,
     levels: SharedLevels,
@@ -316,11 +508,18 @@ pub fn from_device(
 
 /// `snd-aloop` reports EIO when the two ends of the loopback cable use
 /// different formats (e.g. PipeWire opened the application side as stereo).
+#[cfg(unix)]
 fn is_peer_mismatch(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(libc::EIO)
 }
 
-fn wait_for_peer(pcm: &Pcm, stop: &AtomicBool, side: &str) {
+#[cfg(not(unix))]
+fn is_peer_mismatch(_e: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_peer<P: PcmIo>(pcm: &P, stop: &AtomicBool, side: &str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
         log::warn!(
@@ -462,5 +661,71 @@ mod tests {
         let mut p = Vec::new();
         accumulate_peaks(&mut p, &[0, 4_194_304, -8_388_608, 0], 2);
         assert_eq!(p, vec![1.0, 0.5]);
+    }
+
+    struct FakeSource {
+        chunks: Vec<Vec<i32>>,
+        channels: usize,
+    }
+
+    impl Source for FakeSource {
+        fn channels(&self) -> usize {
+            self.channels
+        }
+
+        fn poll(&mut self, out: &mut [i32]) -> std::io::Result<usize> {
+            if self.chunks.is_empty() {
+                return Ok(0);
+            }
+            let chunk = self.chunks.remove(0);
+            let frames = (chunk.len() / self.channels).min(out.len() / self.channels);
+            out[..frames * self.channels].copy_from_slice(&chunk[..frames * self.channels]);
+            Ok(frames)
+        }
+    }
+
+    #[test]
+    fn polled_pump_primes_silence_then_pushes_audio() {
+        let (tx, mut rx) = rtrb::RingBuffer::<i32>::new(128);
+        let stop = Arc::new(AtomicBool::new(false));
+        let levels: SharedLevels = Arc::new(Mutex::new(Levels::default()));
+        let stats = Arc::new(PumpStats::default());
+        let src = FakeSource {
+            // S32_LE values; the pump shifts them down to 24-bit.
+            chunks: vec![vec![0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000]],
+            channels: 1,
+        };
+        let handle = {
+            let (stop, levels, stats) = (stop.clone(), levels.clone(), stats.clone());
+            thread::spawn(move || {
+                to_device_polled(
+                    src,
+                    tx,
+                    stop,
+                    levels,
+                    PumpConfig {
+                        period: 4,
+                        target_periods: 2,
+                        stats,
+                    },
+                )
+            })
+        };
+        // The first two periods (target fill) are silence, then the source's
+        // four frames, delivered without waiting.
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while seen.len() < 12 && Instant::now() < deadline {
+            match rx.pop() {
+                Ok(v) => seen.push(v),
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(handle.join().unwrap().is_ok());
+        assert_eq!(&seen[..8], &[0; 8]);
+        assert_eq!(&seen[8..12], &[0x200, 0x300, 0x400, 0x500]);
+        let peak = levels.lock().unwrap().outputs[0];
+        assert!((peak - 0x500 as f32 / 8_388_608.0).abs() < 1e-9);
     }
 }

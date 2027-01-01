@@ -43,6 +43,7 @@ it. To remove it, uninstall *UsbDk* from *Settings › Apps*.
 | Direct monitor (vendor req) | no: the inferred request stalls the unit (see `docs/protocol.md`) |
 | MIDI in/out (bulk)          | yes                                                      |
 | Audio streaming             | yes: 10 outputs, 12 inputs, with `ua101` and `ua101-panel` |
+| Audio bridge (`ua101d`)     | experimental, source builds only: one WASAPI render endpoint → UA-101 outputs; inputs are metered but not yet exposed to Windows applications |
 | Windows sound device        | no: applications cannot select the unit yet              |
 
 The UA-101 does not appear as a Windows sound card: Windows offers no
@@ -50,3 +51,15 @@ user-space API for isochronous USB audio, so `ua101` and `ua101-panel`
 open the unit directly. Play a WAV file with `ua101 play file.wav`, record
 all inputs with `ua101 record take.wav`, or use the panel's test tone and
 meters.
+
+In a source build, `ua101d` can instead own the unit and bridge applications
+to it: it captures a Windows render endpoint in WASAPI loopback and plays it
+to the UA-101 outputs, while `ua101-panel` connects to the daemon through the
+named pipe `\\.\pipe\ua101d` (status `UA101D`) and shows the audio levels.
+`ua101d.exe` is not yet bundled by the installer. Run
+`ua101d --playback-device "Speakers 01"` (or without the option for the
+system default endpoint), `ua101d --list-devices` to list endpoints and their
+mix formats, and `ua101d --test-tone 5` to check the path. Recording from the
+UA-101 into Windows applications is not available yet. While the daemon
+runs, UsbDk detaches the unit from Roland's driver, so the UA-101 endpoints
+that driver exposed disappear from Windows for that time.

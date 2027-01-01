@@ -1,6 +1,6 @@
 //! The daemon: owns the UA-101 like Roland's kernel driver does, exposes its
-//! audio through the `snd-aloop` loopback card, and serves the control
-//! channel.
+//! audio through the `snd-aloop` loopback card (Linux) or WASAPI loopback of
+//! a render endpoint (Windows), and serves the control channel.
 
 use std::{
     path::PathBuf,
@@ -25,11 +25,19 @@ use ua101_usb::{
 };
 
 use crate::{
-    alsa::{self, Config, Direction, Pcm},
     bridge::{self, Levels, PumpConfig, PumpStats, SharedLevels},
     control::{self, Clients, PatchCommand, Request, State},
+    pcm::Config,
+};
+
+#[cfg(target_os = "linux")]
+use crate::{
+    alsa::{self, Direction, Pcm},
     rtkit,
 };
+
+#[cfg(target_os = "windows")]
+use crate::wasapi;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -40,15 +48,32 @@ use crate::{
 pub struct Args {
     /// ALSA id of the snd-aloop card that carries the audio
     /// (`modprobe snd-aloop id=UA101RS pcm_substreams=1`).
+    #[cfg(target_os = "linux")]
     #[arg(long, default_value = "UA101RS")]
     card_id: String,
-    /// Frames per ALSA period.
+    /// Windows audio render endpoint whose audio is sent to the UA-101
+    /// (friendly name or substring, e.g. "Speakers 01" for the ASIOVADPRO
+    /// virtual cable). Default: the system default output.
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "NAME")]
+    playback_device: Option<String>,
+    /// Windows: list the active WASAPI render and capture endpoints and exit.
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    list_devices: bool,
+    /// Windows: play a 440 Hz test tone into the selected endpoint for the
+    /// given number of seconds and exit (checks the loopback path).
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "SECONDS")]
+    test_tone: Option<u32>,
+    /// Frames per audio period.
     #[arg(long, default_value_t = 256)]
     period: u32,
-    /// Periods per ALSA buffer.
+    /// Periods per audio buffer.
     #[arg(long, default_value_t = 4)]
     periods: u32,
-    /// Control socket (default: $XDG_RUNTIME_DIR/ua101d.sock).
+    /// Control socket (default: $XDG_RUNTIME_DIR/ua101d.sock) or Windows
+    /// named pipe (default: \\.\pipe\ua101d).
     #[arg(long)]
     socket: Option<PathBuf>,
     /// Re-send the saved mixer settings when the unit connects. Off by
@@ -60,10 +85,12 @@ pub struct Args {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "linux")]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn install_signal_handlers() {
     let handler = on_signal as extern "C" fn(libc::c_int);
@@ -71,6 +98,20 @@ fn install_signal_handlers() {
     unsafe {
         libc::signal(libc::SIGINT, handler as libc::sighandler_t);
         libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn install_signal_handlers() {
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn on_ctrl(_ctrl: u32) -> i32 {
+        STOP.store(true, Ordering::SeqCst);
+        1
+    }
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }
 }
 
@@ -165,8 +206,25 @@ impl Shared {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_utility(args: &Args) -> Result<()> {
+    if args.list_devices {
+        for entry in wasapi::list_devices()? {
+            println!("{:<8} {:<42} {}", entry.flow, entry.name, entry.format);
+        }
+    }
+    if let Some(seconds) = args.test_tone {
+        wasapi::play_tone(args.playback_device.as_deref(), seconds)?;
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let args = Args::parse();
+    #[cfg(target_os = "windows")]
+    if args.list_devices || args.test_tone.is_some() {
+        return windows_utility(&args);
+    }
     install_signal_handlers();
 
     let socket = args
@@ -230,6 +288,7 @@ pub fn run() -> Result<()> {
         }
         shared.set_info("info connected=0".into());
     }
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&socket);
     info!("stopped");
     Ok(())
@@ -254,14 +313,22 @@ fn idle(shared: &mut Shared, duration: Duration) {
 
 /// Gives the USB streaming thread real-time priority once it runs.
 fn promote_engine(ctl: &ua101_usb::StreamControl) {
-    for _ in 0..50 {
-        if let Some(tid) = ctl.engine_thread_id() {
-            rtkit::promote("ua101-stream", tid);
-            return;
+    #[cfg(target_os = "linux")]
+    {
+        for _ in 0..50 {
+            if let Some(tid) = ctl.engine_thread_id() {
+                rtkit::promote("ua101-stream", tid);
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
         }
-        thread::sleep(Duration::from_millis(2));
+        warn!("ua101-stream: thread id unknown, left at normal priority");
     }
-    warn!("ua101-stream: thread id unknown, left at normal priority");
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctl;
+        info!("ua101-stream: Windows stream thread raises itself to MMCSS Pro Audio");
+    }
 }
 
 fn spawn_pump<F>(name: &str, f: F) -> Result<JoinHandle<std::io::Result<()>>>
@@ -270,12 +337,30 @@ where
 {
     let label = name.to_string();
     Ok(thread::Builder::new().name(name.into()).spawn(move || {
+        #[cfg(target_os = "linux")]
         rtkit::promote(&label, rtkit::current_tid());
+        #[cfg(target_os = "windows")]
+        {
+            let _ = &label;
+            // The pumps wake every millisecond to keep the USB ring fed;
+            // normal priority lets a busy system starve them past the ring
+            // cushion.
+            // SAFETY: the pseudo-handle refers to the calling thread.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                );
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = label;
         f()
     })?)
 }
 
 fn session(args: &Args, shared: &mut Shared) -> Result<()> {
+    #[cfg(target_os = "linux")]
     let card = alsa::find_card(&args.card_id).ok_or_else(|| {
         anyhow!(
             "no ALSA loopback card with id {:?}; load it with \
@@ -307,12 +392,6 @@ fn session(args: &Args, shared: &mut Shared) -> Result<()> {
         period: args.period,
         periods: args.periods,
     };
-    // Device 1 of the loopback card is ours; applications use device 0.
-    let to_pcm = Pcm::open(card, 1, Direction::Capture, pcm_cfg(play.channels))
-        .context("cannot open the loopback capture side")?;
-    let from_pcm = Pcm::open(card, 1, Direction::Playback, pcm_cfg(capt.channels))
-        .context("cannot open the loopback playback side")?;
-    let period = to_pcm.config().period as usize;
 
     // Like the Windows driver: read the unit's mixer memory and adopt it.
     // Only a silent unit (fresh power-on with SOFT CTRL) gets our state.
@@ -345,42 +424,121 @@ fn session(args: &Args, shared: &mut Shared) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let to_stats = Arc::new(PumpStats::default());
     let from_stats = Arc::new(PumpStats::default());
-    let to_thread = {
-        let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), to_stats.clone());
-        spawn_pump("ua101d-to-device", move || {
-            bridge::to_device(
-                to_pcm,
-                play_tx,
-                stop,
-                levels,
-                PumpConfig {
-                    period,
-                    target_periods: 4,
-                    stats,
-                },
-            )
-        })?
-    };
-    let from_thread = {
-        let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), from_stats.clone());
-        spawn_pump("ua101d-from-device", move || {
-            bridge::from_device(
-                from_pcm,
-                cap_rx,
-                stop,
-                levels,
-                PumpConfig {
-                    period,
-                    target_periods: 4,
-                    stats,
-                },
-            )
-        })?
+
+    #[cfg(target_os = "linux")]
+    let (to_thread, from_thread) = {
+        // Device 1 of the loopback card is ours; applications use device 0.
+        let to_pcm = Pcm::open(card, 1, Direction::Capture, pcm_cfg(play.channels))
+            .context("cannot open the loopback capture side")?;
+        let from_pcm = Pcm::open(card, 1, Direction::Playback, pcm_cfg(capt.channels))
+            .context("cannot open the loopback playback side")?;
+        let period = to_pcm.config().period as usize;
+        let to_thread = {
+            let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), to_stats.clone());
+            spawn_pump("ua101d-to-device", move || {
+                bridge::to_device(
+                    to_pcm,
+                    play_tx,
+                    stop,
+                    levels,
+                    PumpConfig {
+                        period,
+                        target_periods: 4,
+                        stats,
+                    },
+                )
+            })?
+        };
+        let from_thread = {
+            let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), from_stats.clone());
+            spawn_pump("ua101d-from-device", move || {
+                bridge::from_device(
+                    from_pcm,
+                    cap_rx,
+                    stop,
+                    levels,
+                    PumpConfig {
+                        period,
+                        target_periods: 4,
+                        stats,
+                    },
+                )
+            })?
+        };
+        (to_thread, from_thread)
     };
 
+    #[cfg(target_os = "windows")]
+    let (to_thread, from_thread) = {
+        let period = pcm_cfg(play.channels).period.max(1) as usize;
+        let (ready_tx, ready_rx) = mpsc::channel::<std::io::Result<()>>();
+        let to_thread = {
+            let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), to_stats.clone());
+            let device = args.playback_device.clone();
+            let cfg = pcm_cfg(play.channels);
+            spawn_pump("ua101d-to-device", move || {
+                // WASAPI is opened on this thread so the COM apartment and
+                // its interface pointers stay on the thread that uses them.
+                let source = match wasapi::Loopback::open(device.as_deref(), cfg) {
+                    Ok(source) => {
+                        let _ = ready_tx.send(Ok(()));
+                        source
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(std::io::Error::new(e.kind(), e.to_string())));
+                        return Err(e);
+                    }
+                };
+                bridge::to_device_polled(
+                    source,
+                    play_tx,
+                    stop,
+                    levels,
+                    PumpConfig {
+                        period,
+                        target_periods: 4,
+                        stats,
+                    },
+                )
+            })?
+        };
+        if let Ok(Err(e)) = ready_rx.recv_timeout(Duration::from_secs(5)) {
+            let _ = to_thread.join();
+            return Err(anyhow!("cannot open the Windows playback endpoint: {e}"));
+        }
+        let from_thread = {
+            let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), from_stats.clone());
+            let cfg = pcm_cfg(capt.channels);
+            spawn_pump("ua101d-from-device", move || {
+                // Sending UA-101 audio back to applications would render into
+                // a capture endpoint; for now the captured frames are metered
+                // and dropped while pacing the pump.
+                let pcm = wasapi::Discard::new(cfg)?;
+                bridge::from_device_discard(
+                    pcm,
+                    cap_rx,
+                    stop,
+                    levels,
+                    PumpConfig {
+                        period,
+                        target_periods: 4,
+                        stats,
+                    },
+                )
+            })?
+        };
+        (to_thread, from_thread)
+    };
+
+    #[cfg(target_os = "linux")]
     info!(
         "running: {rate} Hz, {} outputs, {} inputs, loopback card {card} ({})",
         play.channels, capt.channels, args.card_id
+    );
+    #[cfg(target_os = "windows")]
+    info!(
+        "running: {rate} Hz, {} outputs, {} inputs, Windows audio bridge",
+        play.channels, capt.channels
     );
     shared.set_info(format!(
         "info rate={rate} inputs={} outputs={} connected=1",
@@ -471,7 +629,10 @@ fn session(args: &Args, shared: &mut Shared) -> Result<()> {
         if last_levels.elapsed() >= Duration::from_millis(50) {
             last_levels = Instant::now();
             if !shared.clients.is_empty() {
-                if let Ok(mut l) = shared.levels.lock() {
+                // Build the line and reset the peaks under the lock, then
+                // broadcast outside it: a slow client must never hold up the
+                // audio pumps that accumulate into `levels`.
+                let line = if let Ok(mut l) = shared.levels.lock() {
                     let fmt = |v: &mut Vec<f32>| {
                         let s = v
                             .iter()
@@ -481,11 +642,15 @@ fn session(args: &Args, shared: &mut Shared) -> Result<()> {
                         v.iter_mut().for_each(|x| *x = 0.0);
                         s
                     };
-                    let line = format!(
+                    Some(format!(
                         "levels in {} out {}",
                         fmt(&mut l.inputs),
                         fmt(&mut l.outputs)
-                    );
+                    ))
+                } else {
+                    None
+                };
+                if let Some(line) = line {
                     shared.clients.broadcast(&line);
                 }
             }

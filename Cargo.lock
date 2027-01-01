@@ -2825,6 +2825,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "ua101-usb",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2855,6 +2856,7 @@ dependencies = [
  "log",
  "rtrb",
  "ua101-usb",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

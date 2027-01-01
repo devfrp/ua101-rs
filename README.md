@@ -19,9 +19,9 @@ Website: <https://devfrp.github.io/ua101-rs/> (source in `site/`).
 | Direct monitoring (experimental) | 🚧    | 🚧    | 🚧      |
 | MIDI in/out                      | ✅    | ✅    | ✅      |
 | Audio, 10 outputs / 12 inputs    | ✅ (usbfs) | 🚧 IOKit isoch | ✅ (UsbDk) |
-| System audio device (`ua101d` driver daemon) | ✅ PipeWire/ALSA, 10 out / 12 in | 🚧 | 🚧 |
+| System audio device (`ua101d` driver daemon) | ✅ PipeWire/ALSA, 10 out / 12 in | 🚧 | 🧪 WASAPI loopback render → UA-101 (playback only, source builds) |
 | Mixer / device panel (Roland SysEx)           | ✅ (addresses partly inferred) | ✅ | ✅ |
-| Level meters (inputs, outputs, MONITOR OUT)   | ✅ (`ua101d`) | 🚧 | ✅ (panel) |
+| Level meters (inputs, outputs, MONITOR OUT)   | ✅ (`ua101d`) | 🚧 | ✅ (panel, `ua101d`) |
 | Real-time audio threads (RealtimeKit / MMCSS) | ✅ | – | ✅ (Pro Audio) |
 | Patch bay with virtual cables (`ua101d`)      | 🧪 | 🚧 | 🚧 |
 
@@ -168,6 +168,29 @@ is routed per channel pair; the CLI reads and writes it with
 byte layout is confirmed on hardware (write and read-back round-trip);
 the meaning of the source codes is still inferred from the control panel.
 
+## The driver daemon on Windows (experimental)
+
+From a source build, `ua101d` also runs on Windows. It owns the unit through
+UsbDk, serves the same control channel on the named pipe `\\.\pipe\ua101d`,
+and `ua101-panel` connects to it automatically (status `UA101D`). Audio from
+applications reaches the UA-101 outputs through shared-mode WASAPI loopback
+of one render endpoint, chosen with `--playback-device NAME` (friendly name
+or substring; omitted selects the system default render endpoint):
+
+```sh
+ua101d --playback-device "Speakers 01"
+```
+
+`ua101d --list-devices` lists the active render and capture endpoints with
+their mix formats, and `ua101d --test-tone 5` plays a 440 Hz tone into the
+selected endpoint. The bridge is only partly finished: applications → UA-101
+works, while the unit's captured inputs are metered in the panel but not yet
+rendered to Windows applications. There is no virtual sound card of our own
+yet, so a render endpoint must already exist (for example a third-party
+virtual audio driver), and `ua101d.exe` is not yet included in the installer.
+While the daemon runs, UsbDk detaches the unit from Roland's driver, so the
+UA-101 endpoints it exposed disappear from Windows for that time.
+
 ## Usage
 
 ```sh
@@ -212,9 +235,10 @@ crates/
   ua101-panel      `ua101-panel` binary (egui): the console, patch bay and
                    dialogs
   ua101d           driver daemon: audio bridge to snd-aloop (pure-Rust ALSA
-                   ioctls) with clock-drift correction, real-time threads
-                   through RealtimeKit, MIDI/mixer control, state mirror,
-                   control socket
+                   ioctls) on Linux or WASAPI loopback on Windows, with
+                   clock-drift correction, real-time threads (RealtimeKit /
+                   MMCSS), MIDI/mixer control, state mirror, control socket
+                   or named pipe
 packaging/         Linux installer, udev rule, macOS bundle, Windows installer
 docs/protocol.md   USB protocol and evidence
 ```

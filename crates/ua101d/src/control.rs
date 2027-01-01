@@ -27,8 +27,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -37,6 +36,17 @@ use std::{
     },
     thread,
 };
+
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+#[cfg(unix)]
+type Conn = UnixStream;
+#[cfg(windows)]
+type Conn = fs::File;
 
 /// A request from a client.
 pub enum Request {
@@ -136,7 +146,7 @@ pub fn parse_dt1_args(s: &str) -> Option<([u8; 4], Vec<u8>)> {
 /// Connected clients.
 #[derive(Default, Clone)]
 pub struct Clients {
-    inner: Arc<Mutex<Vec<(u64, UnixStream)>>>,
+    inner: Arc<Mutex<Vec<(u64, Conn)>>>,
 }
 
 impl Clients {
@@ -155,8 +165,104 @@ impl Clients {
     }
 }
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Turns one request line from client `id` into a [`Request`].
+fn process_line(line: &str, id: u64, clients: &Clients, requests: &Sender<Request>) {
+    if line == "hello" {
+        let _ = requests.send(Request::Hello(id));
+    } else if line.starts_with("patch") || line.starts_with("route") {
+        match parse_patch(line) {
+            Some(c) => {
+                let _ = requests.send(Request::Patch(c));
+            }
+            None => clients.send_to(id, "err usage: patch on|off|clear, route OUT IN"),
+        }
+    } else if let Some(rest) = line.strip_prefix("rq1 ") {
+        let mut it = rest.split_whitespace();
+        let addr: Option<Vec<u8>> = it
+            .by_ref()
+            .take(4)
+            .map(|b| u8::from_str_radix(b, 16).ok().filter(|v| *v < 0x80))
+            .collect();
+        match (addr, it.next().and_then(|s| s.parse::<u32>().ok())) {
+            (Some(a), Some(size)) if a.len() == 4 => {
+                let _ = requests.send(Request::Read([a[0], a[1], a[2], a[3]], size));
+            }
+            _ => clients.send_to(id, "err usage: rq1 AA AA AA AA SIZE"),
+        }
+    } else if let Some(rest) = line.strip_prefix("dt1 ") {
+        match parse_dt1_args(rest) {
+            Some((a, d)) => {
+                let _ = requests.send(Request::Write(a, d));
+            }
+            None => clients.send_to(id, "err bad dt1 arguments"),
+        }
+    } else if !line.is_empty() {
+        clients.send_to(id, "err unknown command");
+    }
+}
+
+/// Reads request lines from one Unix socket client until it disconnects.
+#[cfg(unix)]
+fn serve_client<R: BufRead>(reader: R, id: u64, clients: Clients, requests: Sender<Request>) {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        process_line(line.trim(), id, &clients, &requests);
+    }
+}
+
+/// Reads request lines from one Windows pipe client until it disconnects.
+///
+/// A blocking `ReadFile` on the server end of a synchronous named pipe blocks
+/// writes on the other handle of the same pipe, so this polls with
+/// `PeekNamedPipe` and only reads when bytes are waiting.
+#[cfg(windows)]
+fn serve_client_pipe(mut reader: fs::File, id: u64, clients: Clients, requests: Sender<Request>) {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let handle = reader.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut available = 0u32;
+        // SAFETY: `handle` is a live pipe handle; a null buffer only queries.
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            break; // client closed the pipe
+        }
+        if available == 0 {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        pending.extend_from_slice(&buf[..n]);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw[..raw.len() - 1]);
+            process_line(line.trim(), id, &clients, &requests);
+        }
+    }
+}
+
 /// Starts accepting clients on `path`. Each line a client sends becomes a
 /// [`Request`].
+#[cfg(unix)]
 pub fn listen(path: &Path, clients: Clients, requests: Sender<Request>) -> std::io::Result<()> {
     if path.exists() {
         // A stale socket from a previous run; refuse if a daemon answers.
@@ -173,7 +279,6 @@ pub fn listen(path: &Path, clients: Clients, requests: Sender<Request>) -> std::
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     thread::Builder::new()
         .name("ua101d-accept".into())
         .spawn(move || {
@@ -189,57 +294,147 @@ pub fn listen(path: &Path, clients: Clients, requests: Sender<Request>) -> std::
                 let clients = clients.clone();
                 let _ = thread::Builder::new()
                     .name(format!("ua101d-client-{id}"))
-                    .spawn(move || {
-                        for line in BufReader::new(reader).lines() {
-                            let Ok(line) = line else { break };
-                            let line = line.trim();
-                            if line == "hello" {
-                                let _ = requests.send(Request::Hello(id));
-                            } else if line.starts_with("patch") || line.starts_with("route") {
-                                match parse_patch(line) {
-                                    Some(c) => {
-                                        let _ = requests.send(Request::Patch(c));
-                                    }
-                                    None => clients
-                                        .send_to(id, "err usage: patch on|off|clear, route OUT IN"),
-                                }
-                            } else if let Some(rest) = line.strip_prefix("rq1 ") {
-                                let mut it = rest.split_whitespace();
-                                let addr: Option<Vec<u8>> = it
-                                    .by_ref()
-                                    .take(4)
-                                    .map(|b| u8::from_str_radix(b, 16).ok().filter(|v| *v < 0x80))
-                                    .collect();
-                                match (addr, it.next().and_then(|s| s.parse::<u32>().ok())) {
-                                    (Some(a), Some(size)) if a.len() == 4 => {
-                                        let _ = requests
-                                            .send(Request::Read([a[0], a[1], a[2], a[3]], size));
-                                    }
-                                    _ => clients.send_to(id, "err usage: rq1 AA AA AA AA SIZE"),
-                                }
-                            } else if let Some(rest) = line.strip_prefix("dt1 ") {
-                                match parse_dt1_args(rest) {
-                                    Some((a, d)) => {
-                                        let _ = requests.send(Request::Write(a, d));
-                                    }
-                                    None => clients.send_to(id, "err bad dt1 arguments"),
-                                }
-                            } else if !line.is_empty() {
-                                clients.send_to(id, "err unknown command");
+                    .spawn(move || serve_client(BufReader::new(reader), id, clients, requests));
+            }
+        })?;
+    Ok(())
+}
+
+/// Windows: one named-pipe instance per client, named after `path`
+/// (`\\.\pipe\ua101d`).
+#[cfg(windows)]
+pub fn listen(path: &Path, clients: Clients, requests: Sender<Request>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    fn create_pipe(name: &[u16], first: bool) -> std::io::Result<HANDLE> {
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | if first {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
+        // SAFETY: `name` is NUL-terminated and all other arguments are valid.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65_536,
+                65_536,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(handle)
+        }
+    }
+
+    let name: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let first = match create_pipe(&name, true) {
+        Ok(h) => h,
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("another ua101d is already listening on {}", path.display()),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    // Raw handles are plain pointers, which are not `Send`; the pipe handle
+    // crosses into the accept thread as an integer.
+    let first = first as usize;
+    thread::Builder::new()
+        .name("ua101d-accept".into())
+        .spawn(move || {
+            let mut instance = first;
+            loop {
+                // SAFETY: `instance` is a valid pipe handle from CreateNamedPipeW.
+                let connected =
+                    unsafe { ConnectNamedPipe(instance as HANDLE, std::ptr::null_mut()) };
+                if connected == 0 {
+                    // SAFETY: GetLastError takes no arguments.
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_PIPE_CONNECTED {
+                        // SAFETY: closes the unused instance once.
+                        unsafe { CloseHandle(instance as HANDLE) };
+                        match create_pipe(&name, false) {
+                            Ok(h) => {
+                                instance = h as usize;
+                                continue;
                             }
+                            Err(_) => break,
                         }
-                    });
+                    }
+                }
+                let next = create_pipe(&name, false).ok().map(|h| h as usize);
+                // SAFETY: ownership of the connected handle moves into `stream`.
+                let stream = unsafe {
+                    fs::File::from_raw_handle(instance as std::os::windows::io::RawHandle)
+                };
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let reader = match stream.try_clone() {
+                    Ok(reader) => reader,
+                    Err(_) => match next {
+                        Some(h) => {
+                            instance = h;
+                            continue;
+                        }
+                        None => break,
+                    },
+                };
+                if let Ok(mut v) = clients.inner.lock() {
+                    v.push((id, stream));
+                }
+                let (req, cli) = (requests.clone(), clients.clone());
+                let _ = thread::Builder::new()
+                    .name(format!("ua101d-client-{id}"))
+                    .spawn(move || serve_client_pipe(reader, id, cli, req));
+                match next {
+                    Some(h) => instance = h,
+                    None => break,
+                }
             }
         })?;
     Ok(())
 }
 
 /// Where the mixer mirror is saved.
+#[cfg(not(windows))]
 pub fn state_path() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("ua101d").join("mixer.txt")
+}
+
+/// Where the mixer mirror is saved.
+#[cfg(windows)]
+pub fn state_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     base.join("ua101d").join("mixer.txt")
 }
 

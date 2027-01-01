@@ -49,4 +49,11 @@ pub fn daemon_socket_path() -> std::path::PathBuf {
         }
     }
 }
+
+/// Windows: the `ua101d` control endpoint is the named pipe
+/// `\\.\pipe\ua101d`.
+#[cfg(windows)]
+pub fn daemon_socket_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(r"\\.\pipe\ua101d")
+}
 pub use ua101_protocol as protocol;

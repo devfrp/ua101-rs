@@ -127,20 +127,14 @@ const IOCTL_DROP: u32 = ioc(IOC_NONE, 0x43, 0);
 const IOCTL_WRITEI: u32 = ioc(IOC_WRITE, 0x50, size_of::<XferI>());
 const IOCTL_READI: u32 = ioc(IOC_READ, 0x51, size_of::<XferI>());
 
+pub use crate::pcm::Config;
+use crate::pcm::PcmIo;
+
 /// Stream direction of a PCM device node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Playback,
     Capture,
-}
-
-/// Negotiated configuration.
-#[derive(Debug, Clone, Copy)]
-pub struct Config {
-    pub channels: u32,
-    pub rate: u32,
-    pub period: u32,
-    pub periods: u32,
 }
 
 /// An open PCM device in interleaved S32_LE mode.
@@ -251,6 +245,28 @@ impl Pcm {
     pub fn read(&self, samples: &mut [i32]) -> io::Result<usize> {
         let frames = samples.len() / self.config.channels as usize;
         self.transfer(samples.as_mut_ptr().cast(), frames)
+    }
+}
+
+impl PcmIo for Pcm {
+    fn config(&self) -> Config {
+        Pcm::config(self)
+    }
+
+    fn xruns(&self) -> u64 {
+        Pcm::xruns(self)
+    }
+
+    fn write(&self, samples: &[i32]) -> io::Result<usize> {
+        Pcm::write(self, samples)
+    }
+
+    fn read(&self, samples: &mut [i32]) -> io::Result<usize> {
+        Pcm::read(self, samples)
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        Pcm::prepare(self)
     }
 }
 
