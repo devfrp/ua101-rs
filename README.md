@@ -19,7 +19,7 @@ Website: <https://devfrp.github.io/ua101-rs/> (source in `site/`).
 | Direct monitoring (experimental) | 🚧    | 🚧    | 🚧      |
 | MIDI in/out                      | ✅    | ✅    | ✅      |
 | Audio, 10 outputs / 12 inputs    | ✅ (usbfs) | 🚧 IOKit isoch | ✅ (UsbDk) |
-| System audio device (`ua101d` driver daemon) | ✅ PipeWire/ALSA, 10 out / 12 in | 🚧 | 🧪 WASAPI loopback render → UA-101 (playback only, source builds) |
+| System audio device (`ua101d` driver daemon) | ✅ PipeWire/ALSA, 10 out / 12 in | 🚧 | 🧪 WASAPI bridge to existing endpoints (source builds) |
 | Mixer / device panel (Roland SysEx)           | ✅ (addresses partly inferred) | ✅ | ✅ |
 | Level meters (inputs, outputs, MONITOR OUT)   | ✅ (`ua101d`) | 🚧 | ✅ (panel, `ua101d`) |
 | Real-time audio threads (RealtimeKit / MMCSS) | ✅ | – | ✅ (Pro Audio) |
@@ -172,24 +172,35 @@ the meaning of the source codes is still inferred from the control panel.
 
 From a source build, `ua101d` also runs on Windows. It owns the unit through
 UsbDk, serves the same control channel on the named pipe `\\.\pipe\ua101d`,
-and `ua101-panel` connects to it automatically (status `UA101D`). Audio from
-applications reaches the UA-101 outputs through shared-mode WASAPI loopback
-of one render endpoint, chosen with `--playback-device NAME` (friendly name
-or substring; omitted selects the system default render endpoint):
+and `ua101-panel` connects to it automatically (status `UA101D`).
+
+Applications → UA-101: the daemon captures one render endpoint in shared-mode
+WASAPI loopback and sends it to the UA-101 outputs. Choose it with
+`--playback-device NAME` (friendly name or substring; omitted selects the
+system default render endpoint).
+
+UA-101 → applications: `--inputs-device NAME` selects a render endpoint to
+which the daemon plays the captured UA-101 inputs (resampled to the endpoint
+mix format; `--inputs-offset N` selects the first UA-101 input channel,
+0-based, default 0). Without `--inputs-device` the inputs are only metered in
+the panel. Rendering into a render endpoint was verified through WASAPI
+loopback at 44.1 kHz and 48 kHz; it does not by itself create a capture
+endpoint that ordinary recording applications can select. That needs a
+loopback virtual audio driver of our own, which is not available yet (a
+kernel-mode driver requires signing / test signing), so `ua101d.exe` is not
+yet included in the installer either.
 
 ```sh
-ua101d --playback-device "Speakers 01"
+ua101d --playback-device "Speakers 01" --inputs-device "Speakers 02" --inputs-offset 8
 ```
 
 `ua101d --list-devices` lists the active render and capture endpoints with
-their mix formats, and `ua101d --test-tone 5` plays a 440 Hz tone into the
-selected endpoint. The bridge is only partly finished: applications → UA-101
-works, while the unit's captured inputs are metered in the panel but not yet
-rendered to Windows applications. There is no virtual sound card of our own
-yet, so a render endpoint must already exist (for example a third-party
-virtual audio driver), and `ua101d.exe` is not yet included in the installer.
-While the daemon runs, UsbDk detaches the unit from Roland's driver, so the
-UA-101 endpoints it exposed disappear from Windows for that time.
+their mix formats. Diagnostic modes: `--test-tone 5` plays a 440 Hz tone into
+the `--playback-device` endpoint, and `--test-capture 5 --capture-device NAME
+[--capture-loopback]` prints per-channel peak levels every 250 ms (from a
+capture endpoint, or from a render endpoint in loopback mode). While the
+daemon runs, UsbDk detaches the unit from Roland's driver, so the UA-101
+endpoints it exposed disappear from Windows for that time.
 
 ## Usage
 

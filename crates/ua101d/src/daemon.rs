@@ -57,6 +57,16 @@ pub struct Args {
     #[cfg(target_os = "windows")]
     #[arg(long, value_name = "NAME")]
     playback_device: Option<String>,
+    /// Windows render endpoint that receives the UA-101 inputs (friendly name
+    /// or substring), so applications can record them through a virtual
+    /// cable. Omitted: the inputs are only metered in the panel.
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "NAME")]
+    inputs_device: Option<String>,
+    /// Windows: first UA-101 input channel (0-based) sent to --inputs-device.
+    #[cfg(target_os = "windows")]
+    #[arg(long, default_value_t = 0)]
+    inputs_offset: usize,
     /// Windows: list the active WASAPI render and capture endpoints and exit.
     #[cfg(target_os = "windows")]
     #[arg(long)]
@@ -66,6 +76,21 @@ pub struct Args {
     #[cfg(target_os = "windows")]
     #[arg(long, value_name = "SECONDS")]
     test_tone: Option<u32>,
+    /// Windows capture endpoint probed by --test-capture (friendly name or
+    /// substring; default: system default capture endpoint).
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "NAME")]
+    capture_device: Option<String>,
+    /// Windows: capture the selected capture endpoint for the given number
+    /// of seconds and print per-channel peak levels every 250 ms.
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "SECONDS")]
+    test_capture: Option<u32>,
+    /// With --test-capture: capture the selected render endpoint in loopback
+    /// mode instead of a capture endpoint.
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    capture_loopback: bool,
     /// Frames per audio period.
     #[arg(long, default_value_t = 256)]
     period: u32,
@@ -216,13 +241,20 @@ fn windows_utility(args: &Args) -> Result<()> {
     if let Some(seconds) = args.test_tone {
         wasapi::play_tone(args.playback_device.as_deref(), seconds)?;
     }
+    if let Some(seconds) = args.test_capture {
+        wasapi::probe_capture(
+            args.capture_device.as_deref(),
+            seconds,
+            args.capture_loopback,
+        )?;
+    }
     Ok(())
 }
 
 pub fn run() -> Result<()> {
     let args = Args::parse();
     #[cfg(target_os = "windows")]
-    if args.list_devices || args.test_tone.is_some() {
+    if args.list_devices || args.test_tone.is_some() || args.test_capture.is_some() {
         return windows_utility(&args);
     }
     install_signal_handlers();
@@ -471,21 +503,23 @@ fn session(args: &Args, shared: &mut Shared) -> Result<()> {
     #[cfg(target_os = "windows")]
     let (to_thread, from_thread) = {
         let period = pcm_cfg(play.channels).period.max(1) as usize;
-        let (ready_tx, ready_rx) = mpsc::channel::<std::io::Result<()>>();
+        let (to_ready_tx, to_ready_rx) = mpsc::channel::<std::io::Result<()>>();
+        let (from_ready_tx, from_ready_rx) = mpsc::channel::<std::io::Result<()>>();
         let to_thread = {
             let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), to_stats.clone());
             let device = args.playback_device.clone();
             let cfg = pcm_cfg(play.channels);
+            let ready = to_ready_tx;
             spawn_pump("ua101d-to-device", move || {
                 // WASAPI is opened on this thread so the COM apartment and
                 // its interface pointers stay on the thread that uses them.
                 let source = match wasapi::Loopback::open(device.as_deref(), cfg) {
                     Ok(source) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let _ = ready.send(Ok(()));
                         source
                     }
                     Err(e) => {
-                        let _ = ready_tx.send(Err(std::io::Error::new(e.kind(), e.to_string())));
+                        let _ = ready.send(Err(std::io::Error::new(e.kind(), e.to_string())));
                         return Err(e);
                     }
                 };
@@ -502,31 +536,53 @@ fn session(args: &Args, shared: &mut Shared) -> Result<()> {
                 )
             })?
         };
-        if let Ok(Err(e)) = ready_rx.recv_timeout(Duration::from_secs(5)) {
-            let _ = to_thread.join();
-            return Err(anyhow!("cannot open the Windows playback endpoint: {e}"));
-        }
         let from_thread = {
             let (stop, levels, stats) = (stop.clone(), shared.levels.clone(), from_stats.clone());
             let cfg = pcm_cfg(capt.channels);
+            let device = args.inputs_device.clone();
+            let offset = args.inputs_offset;
+            let ready = from_ready_tx;
             spawn_pump("ua101d-from-device", move || {
-                // Sending UA-101 audio back to applications would render into
-                // a capture endpoint; for now the captured frames are metered
-                // and dropped while pacing the pump.
-                let pcm = wasapi::Discard::new(cfg)?;
-                bridge::from_device_discard(
-                    pcm,
-                    cap_rx,
-                    stop,
-                    levels,
-                    PumpConfig {
-                        period,
-                        target_periods: 4,
-                        stats,
-                    },
-                )
+                let pump = PumpConfig {
+                    period: cfg.period.max(1) as usize,
+                    target_periods: 4,
+                    stats,
+                };
+                if let Some(device) = device.as_deref() {
+                    let renderer = match wasapi::Renderer::open(Some(device), cfg, offset) {
+                        Ok(renderer) => {
+                            let _ = ready.send(Ok(()));
+                            renderer
+                        }
+                        Err(e) => {
+                            let _ = ready.send(Err(std::io::Error::new(e.kind(), e.to_string())));
+                            return Err(e);
+                        }
+                    };
+                    bridge::from_device(renderer, cap_rx, stop, levels, pump)
+                } else {
+                    let _ = ready.send(Ok(()));
+                    // Without a destination endpoint the captured frames are
+                    // metered and dropped while pacing the pump.
+                    let pcm = wasapi::Discard::new(cfg)?;
+                    bridge::from_device_discard(pcm, cap_rx, stop, levels, pump)
+                }
             })?
         };
+        let wait = |rx: Receiver<std::io::Result<()>>, what: &str| -> Result<()> {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(anyhow!("cannot open the Windows {what} endpoint: {e}")),
+                Err(_) => Err(anyhow!("Windows {what} endpoint did not open in time")),
+            }
+        };
+        let opened = wait(to_ready_rx, "playback").and_then(|()| wait(from_ready_rx, "inputs"));
+        if let Err(e) = opened {
+            stop.store(true, Ordering::SeqCst);
+            let _ = to_thread.join();
+            let _ = from_thread.join();
+            return Err(e);
+        }
         (to_thread, from_thread)
     };
 

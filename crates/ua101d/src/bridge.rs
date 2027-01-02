@@ -411,8 +411,9 @@ pub fn from_device_discard<P: PcmIo>(
     Ok(())
 }
 
-/// UA-101 inputs → loopback → applications.
-#[cfg(target_os = "linux")]
+/// UA-101 inputs → loopback → applications. On Windows the endpoint is the
+/// WASAPI renderer whose blocking `write` paces the pump on the endpoint clock.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn from_device<P: PcmIo>(
     pcm: P,
     mut rx: rtrb::Consumer<i32>,
@@ -420,6 +421,8 @@ pub fn from_device<P: PcmIo>(
     levels: SharedLevels,
     cfg: PumpConfig,
 ) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let _timer = HighResTimer::new();
     let channels = pcm.config().channels as usize;
     let target = cfg.target_periods * cfg.period;
     let band = 2 * cfg.period;
@@ -518,7 +521,7 @@ fn is_peer_mismatch(_e: &std::io::Error) -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn wait_for_peer<P: PcmIo>(pcm: &P, stop: &AtomicBool, side: &str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {

@@ -9,6 +9,7 @@
 #![allow(unsafe_code)]
 
 use std::{
+    cell::RefCell,
     ffi::c_void,
     io,
     ptr::{null, null_mut},
@@ -24,7 +25,7 @@ use windows_sys::core::GUID;
 
 use crate::{
     bridge::Source,
-    pcm::{Config, PcmIo},
+    pcm::{Config, PcmIo, Resampler},
 };
 
 type Hr = i32;
@@ -1019,6 +1020,157 @@ impl Source for Loopback {
     }
 }
 
+/// WASAPI render endpoint fed with the UA-101 captured inputs (UA-101 →
+/// applications). It takes S32_LE frames at the UA-101 rate and channel count,
+/// resamples them to the endpoint mix format and keeps the endpoint buffer
+/// topped up to about two periods, blocking in `write` when it is full: that
+/// paces the capture pump on the endpoint clock and leaves room for the drift
+/// control to stretch periods by one frame.
+pub struct Renderer {
+    client: Com,
+    render: Com,
+    mix: MixFormat,
+    config: Config,
+    buffer_frames: usize,
+    target_padding: usize,
+    state: RefCell<Resampler>,
+    /// Must drop last: COM interfaces are released before CoUninitialize.
+    _com: ComInit,
+}
+
+impl Renderer {
+    /// Opens the render endpoint `device` (friendly name or substring;
+    /// `None` selects the system default output) and presents it as a sink
+    /// for `config.channels` interleaved S32_LE channels at `config.rate`.
+    /// Endpoint channel `c` carries UA-101 input channel `c + channel_offset`.
+    pub fn open(device: Option<&str>, config: Config, channel_offset: usize) -> io::Result<Self> {
+        if config.channels == 0 || config.rate == 0 {
+            return Err(bad_message("invalid bridge PCM configuration"));
+        }
+        let com = ComInit::new()?;
+        let enumerator = create_enumerator()?;
+        let (name, endpoint) = find_endpoint(&enumerator, E_RENDER, device)?;
+        let client = open_render_client(&name, &endpoint)?;
+        let raw = client.client_mix_format()?;
+        let mix = raw.parse()?;
+        client.client_initialize(raw.ptr(), 0, 100)?;
+        let buffer_frames = client.client_get_buffer_size()? as usize;
+        let render = client.client_service(&IID_IAUDIORENDERCLIENT)?;
+        client.client_start()?;
+        let period_out = (u64::from(config.period) * u64::from(mix.rate))
+            .div_ceil(u64::from(config.rate)) as usize;
+        let target_padding = (2 * period_out).max(1).min(buffer_frames.max(1));
+        let input_channels = config.channels as usize;
+        let mix_channels = mix.channels;
+        let mix_rate = mix.rate;
+        let used = mix_channels.min(input_channels.saturating_sub(channel_offset));
+        if used == 0 {
+            log::warn!(
+                "WASAPI renderer: channel offset {channel_offset} leaves no UA-101 input \
+                 to send to {name}"
+            );
+        }
+        log::info!(
+            "WASAPI renderer: {name}: {} <- {} Hz, {} ch (inputs {})",
+            mix.describe(),
+            config.rate,
+            input_channels,
+            if used == 0 {
+                "none".to_string()
+            } else {
+                format!("{}..{}", channel_offset + 1, channel_offset + used)
+            }
+        );
+        Ok(Self {
+            client,
+            render,
+            mix,
+            config,
+            buffer_frames,
+            target_padding,
+            state: RefCell::new(Resampler::new(
+                input_channels,
+                mix_channels,
+                channel_offset,
+                config.rate,
+                mix_rate,
+            )),
+            _com: com,
+        })
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.client.client_stop();
+    }
+}
+
+impl PcmIo for Renderer {
+    fn config(&self) -> Config {
+        self.config
+    }
+
+    fn xruns(&self) -> u64 {
+        0
+    }
+
+    fn write(&self, samples: &[i32]) -> io::Result<usize> {
+        let in_ch = self.config.channels as usize;
+        if !samples.len().is_multiple_of(in_ch) {
+            return Err(bad_message("renderer input is not frame-aligned"));
+        }
+        let frames_in = samples.len() / in_ch;
+        let mix_ch = self.mix.channels;
+        let mut produced = Vec::new();
+        self.state.borrow_mut().process(samples, &mut produced);
+
+        let frames = produced.len() / mix_ch;
+        let mut written = 0usize;
+        let poll = Duration::from_millis(1);
+        while written < frames {
+            let padding = self.client.client_current_padding()? as usize;
+            if padding >= self.target_padding {
+                thread::sleep(poll);
+                continue;
+            }
+            let room = self.buffer_frames.saturating_sub(padding);
+            let want = (frames - written)
+                .min(self.target_padding - padding)
+                .min(room);
+            if want == 0 {
+                thread::sleep(poll);
+                continue;
+            }
+            let data = self.render.render_get_buffer(want as u32)?;
+            for f in 0..want {
+                let src = &produced[(written + f) * mix_ch..(written + f + 1) * mix_ch];
+                // SAFETY: GetBuffer returned room for `want` frames in the mix format.
+                let frame_ptr = unsafe { data.add(f * self.mix.block_align) };
+                for (c, &v) in src.iter().enumerate() {
+                    // SAFETY: channel `c` lies inside this frame.
+                    let sample_ptr = unsafe { frame_ptr.add(c * self.mix.format.bytes()) };
+                    encode_sample(v, self.mix.format, sample_ptr);
+                }
+            }
+            self.render.render_release_buffer(want as u32, 0)?;
+            written += want;
+        }
+        Ok(frames_in)
+    }
+
+    fn read(&self, _samples: &mut [i32]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "WASAPI renderer cannot read",
+        ))
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Discarding endpoint for the UA-101 → applications direction: `from_device`
 /// paces itself on the USB capture ring, so writes return at once.
 pub struct Discard {
@@ -1055,6 +1207,81 @@ impl PcmIo for Discard {
     fn prepare(&self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Captures `device` (or the default capture endpoint) for `seconds` and
+/// prints the peak level per channel every 250 ms, to check which virtual
+/// capture endpoint receives audio rendered to a given endpoint.
+pub fn probe_capture(device: Option<&str>, seconds: u32, loopback: bool) -> io::Result<()> {
+    let _com = ComInit::new()?;
+    let enumerator = create_enumerator()?;
+    let (flow, flow_name) = if loopback {
+        (E_RENDER, "render loopback")
+    } else {
+        (E_CAPTURE, "capture")
+    };
+    let (name, endpoint) = find_endpoint(&enumerator, flow, device)?;
+    let client = open_render_client(&name, &endpoint)?;
+    let raw = client.client_mix_format()?;
+    let mix = raw.parse()?;
+    let flags = if loopback {
+        AUDCLNT_STREAMFLAGS_LOOPBACK
+    } else {
+        0
+    };
+    client.client_initialize(raw.ptr(), flags, 100)?;
+    let capture = client.client_service(&IID_IAUDIOCAPTURECLIENT)?;
+    log::info!("{flow_name} of {name} for {seconds} s ({})", mix.describe());
+    client.client_start()?;
+    let result = (|| -> io::Result<()> {
+        let end = Instant::now() + Duration::from_secs(u64::from(seconds));
+        let mut peaks = vec![0f32; mix.channels];
+        let mut next_report = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < end {
+            loop {
+                let frames = capture.capture_next_packet_size()?;
+                if frames == 0 {
+                    break;
+                }
+                let (data, frames, flags) = capture.capture_get_buffer()?;
+                if frames == 0 {
+                    capture.capture_release_buffer(0)?;
+                    break;
+                }
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT == 0 && !data.is_null() {
+                    let n = frames as usize;
+                    let bps = mix.format.bytes();
+                    for f in 0..n {
+                        // SAFETY: WASAPI guarantees `frames * block_align` bytes at `data`.
+                        let frame_ptr = unsafe { data.add(f * mix.block_align) };
+                        for (c, peak) in peaks.iter_mut().enumerate() {
+                            // SAFETY: channel `c` lies inside this frame.
+                            let sample_ptr = unsafe { frame_ptr.add(c * bps) };
+                            let v = decode_sample(sample_ptr, mix.format).abs();
+                            if v > *peak {
+                                *peak = v;
+                            }
+                        }
+                    }
+                }
+                capture.capture_release_buffer(frames)?;
+            }
+            if Instant::now() >= next_report {
+                next_report += Duration::from_millis(250);
+                let line = peaks
+                    .iter()
+                    .map(|p| format!("{p:.4}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!("{line}");
+                peaks.fill(0.0);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    })();
+    client.client_stop();
+    result
 }
 
 /// Plays a steady 440 Hz sine into `device` (or the default selection) for
